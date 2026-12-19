@@ -204,7 +204,7 @@ def restore(stream: Any, sock_path: str | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="secrets", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="unambient", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("trust", help="trust a repo's secretspec.toml (approve on Ctrl+Alt+F12)")
     t.add_argument("repo", nargs="?", type=Path, default=Path.cwd())

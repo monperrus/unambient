@@ -40,5 +40,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q --no-cov -rs | tee "$RUNNER_TEMP/pytest.txt"
           ! grep -q "SKIPPED" "$RUNNER_TEMP/pytest.txt"
+      - name: shellcheck
+        run: shellcheck -S warning deploy/*.sh tests/live/*.sh
       - name: wheel
         run: uv build

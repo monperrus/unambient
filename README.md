@@ -15,6 +15,17 @@ Secrets for a Linux workstation where AI coding agents, package installers and s
 
 Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, packaging. Until `Get` exists, `Trust` returns a token that the CLI stores in the caller's session keyring, which `design.md` replaces.
 
+## Install (until the Debian package and the NixOS module exist)
+
+As root, on a host running OpenBao whose root token is the systemd credential `/etc/credstore.encrypted/openbao.root-token`, from a pinned commit read as the checkout's owner:
+
+```
+bash -c "$(runuser -u OP -- git -C CHECKOUT show SHA:deploy/install.sh)" install \
+  --checkout CHECKOUT --commit SHA --operator OP --recipients-git DIR REV:PATH
+```
+
+Then, as the operator: `bash tests/live/test_install.sh`.
+
 ## Development
 
 ```
