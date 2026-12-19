@@ -101,6 +101,7 @@ else
   mv "$LIB/unambient.new" "$LIB/unambient"
   rm -rf -- "$LIB/unambient.old" "$tmp"
   echo "$SHA" > "$LIB/COMMIT"
+  chmod 0644 "$LIB/COMMIT"
 fi
 launcher() { # launcher MODULE DEST
   local body
