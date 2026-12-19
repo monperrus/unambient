@@ -1,0 +1,23 @@
+# unambient's profile for an agent run (systemd AppArmorProfile=unambient-agent): apparmor/README.md.
+abi <abi/4.0>,
+include <tunables/global>
+include <tunables/unambient>
+
+profile unambient-agent flags=(attach_disconnected,mediate_deleted) {
+  include <abstractions/unambient-agent>
+
+  # Tools on the user's PATH: a run cannot plant code in ~/bin (unambient-agent-tools can).
+  if $unambient_enforce {
+    audit deny @{HOME}/bin/{,**} w,
+  } else {
+    audit @{HOME}/bin/{,**} w,
+  }
+
+  include if exists <local/unambient-agent>
+}
+
+# The same, for a run whose repository is the user's tools (~/bin).
+profile unambient-agent-tools flags=(attach_disconnected,mediate_deleted) {
+  include <abstractions/unambient-agent>
+  include if exists <local/unambient-agent-tools>
+}

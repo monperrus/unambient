@@ -1,0 +1,65 @@
+# Rules shared by unambient-agent and unambient-agent-tools (apparmor/README.md).
+# Everything is allowed, and every program a run starts stays in the run's profile (ix), except
+# what would let a run read the user's secrets or start code outside the run.
+
+  allow capability,
+  allow file rwlkm /{**,},
+  allow file ix /{**,},
+  allow network,
+  allow unix,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow ptrace (read),
+  allow ptrace (trace) peer=unambient-agent{,-tools},
+
+  if $unambient_enforce {
+    # Secret stores: the Secret Service (oo7, gnome-keyring, KeePassXC), its portal, KWallet.
+    audit deny dbus send bus=session path=/org/freedesktop/secrets{,/**},
+    audit deny dbus send bus=session interface=org.freedesktop.Secret.*,
+    audit deny dbus send bus=session interface=org.freedesktop.portal.Secret,
+    audit deny dbus send bus=session interface=org.kde.KWallet,
+    audit deny @{run}/user/@{uid}/keyring/** rw,
+    audit deny @{HOME}/.local/share/keyrings/{,**} rw,
+
+    # Code outside the run: the systemd user manager, the operator's tmux, cron and at.
+    audit deny dbus send bus=session path=/org/freedesktop/systemd1{,/**},
+    audit deny @{run}/user/@{uid}/systemd/private w,
+    audit deny /tmp/tmux-@{uid}/** w,
+    audit deny /usr/bin/{crontab,at,batch} x,
+
+    # Debugging the operator's processes.
+    audit deny ptrace (trace) peer=unconfined,
+
+    # Files that run code in the operator's later sessions.
+    audit deny @{HOME}/.{bashrc,bash_profile,bash_login,bash_logout,profile,zshrc,zshenv,zprofile,inputrc,xprofile,xsessionrc} w,
+    audit deny @{HOME}/.{gitconfig,config/git/config} w,
+    audit deny @{HOME}/.ssh/{rc,config,authorized_keys} w,
+    audit deny @{HOME}/.config/{autostart,environment.d,systemd/user}/{,**} w,
+    audit deny @{HOME}/.local/share/systemd/user/{,**} w,
+  } else {
+    audit dbus send bus=session path=/org/freedesktop/secrets{,/**},
+    audit dbus send bus=session interface=org.freedesktop.Secret.*,
+    audit dbus send bus=session interface=org.freedesktop.portal.Secret,
+    audit dbus send bus=session interface=org.kde.KWallet,
+    audit @{run}/user/@{uid}/keyring/** rw,
+    audit @{HOME}/.local/share/keyrings/{,**} rw,
+
+    audit dbus send bus=session path=/org/freedesktop/systemd1{,/**},
+    audit @{run}/user/@{uid}/systemd/private w,
+    audit /tmp/tmux-@{uid}/** w,
+    audit /usr/bin/{crontab,at,batch} ix,
+
+    audit ptrace (trace) peer=unconfined,
+
+    audit @{HOME}/.{bashrc,bash_profile,bash_login,bash_logout,profile,zshrc,zshenv,zprofile,inputrc,xprofile,xsessionrc} w,
+    audit @{HOME}/.{gitconfig,config/git/config} w,
+    audit @{HOME}/.ssh/{rc,config,authorized_keys} w,
+    audit @{HOME}/.config/{autostart,environment.d,systemd/user}/{,**} w,
+    audit @{HOME}/.local/share/systemd/user/{,**} w,
+  }

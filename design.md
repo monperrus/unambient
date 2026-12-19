@@ -24,7 +24,7 @@ Every workload that may use a secret runs as a run: a unit that the kernel ident
 
 ## Components
 
-- **The runner** (root). `StartRun(repo, argv, fds)` starts a run: a transient system unit for the operator's uid under the `agent` profile, with the caller's terminal passed by file descriptor, as `systemd-run --pty` does. The agent launcher starts agent sessions through it and the job scheduler starts unattended jobs through it, so a scheduled job is a run too and needs no bearer token.
+- **The runner** (root). `StartRun(repo, argv, fds)` starts a run: a transient system unit for the operator's uid under the `unambient-agent` AppArmor profile, with the caller's terminal passed by file descriptor, as `systemd-run --pty` does. The agent launcher starts agent sessions through it and the job scheduler starts unattended jobs through it, so a scheduled job is a run too and needs no bearer token.
 - **unambientd** (system user `unambient`). The trusted path and the broker, on the Varlink socket `/run/unambient/trust.sock`.
   - It owns the virtual console tty12, which the display manager never uses (the graphical session takes the first free VT from 7 on; gettys use 1–6). Approvals are typed there.
   - It answers `Get(service, name)` for the run whose approved manifest grants the item, reading OpenBao with its own token. Values travel only into the run's memory, on demand.
@@ -120,7 +120,7 @@ Each component runs as its own user, and the users form trust zones:
 A workload has three identities, each attested by the kernel and read by the broker from the socket peer:
 - **User:** on whose behalf it acts. The uid (`SO_PEERCRED`). Agents keep the operator's uid, so files, git and state work unchanged.
 - **Tool:** which program, confined how. The AppArmor label (`SO_PEERSEC`). A process cannot leave its profile; it can only enter a stricter one, so a label says "confined as an agent", not "is this run".
-- **Run:** which instance (this session, this job), for which approved policy. A transient system unit `run-<id>.service` with `User=` the operator and `AppArmorProfile=agent`. Its cgroup is created by PID 1 and owned by root: no process of the uid can join it or move its processes out, and with Yama `ptrace_scope=1` none can attach to its processes, since none is their ancestor.
+- **Run:** which instance (this session, this job), for which approved policy. A transient system unit `run-<id>.service` with `User=` the operator and `AppArmorProfile=unambient-agent`. Its cgroup is created by PID 1 and owned by root: no process of the uid can join it or move its processes out, and with Yama `ptrace_scope=1` none can attach to its processes, since none is their ancestor.
 
 The broker maps a connection to its run: `SO_PEERPIDFD` → the pidfd's pid → `/proc/<pid>/cgroup` → the unit, then reads the pid again. If the caller exited in between, its pid may belong to another process, and the answer is "no run", never another run. A unit counts as a run only if its cgroup is `system.slice/run-<id>.service` and root-owned. `secrets whoami` prints how the broker sees its caller.
 
@@ -137,10 +137,11 @@ Break-glass items (TPM SO and recovery PINs, account passwords behind app passwo
 
 ## Confinement
 
-The `agent` AppArmor profile closes the ways around the broker:
-- no D-Bus to `org.freedesktop.secrets` and no systemd user manager socket;
-- no `crontab` or `at`, no ptrace;
-- no writes to shell startup files, and no writes to `~/bin`, except in a run whose repo is `~/bin` itself.
+A run's processes are confined by the AppArmor profile `unambient-agent` (`apparmor/`). Everything a developer's session does is allowed, and every program a run starts stays in the profile, so the only way to a secret is the broker:
+- the secret stores are out of reach: D-Bus to the Secret Service, its portal and KWallet, the keyring daemon's socket and its files;
+- code outside the run cannot be started: D-Bus to the systemd user manager and its socket, the operator's tmux server, `crontab` and `at`;
+- the operator's own processes cannot be debugged (ptrace);
+- the files that run code in the operator's later sessions are read-only: shell startup files, git and ssh configuration, autostart entries, user units, and `~/bin`. A run whose repo is `~/bin` itself gets `unambient-agent-tools`, the same profile without the `~/bin` rule.
 
 ## Lifetime
 

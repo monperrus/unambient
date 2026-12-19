@@ -15,6 +15,8 @@ Secrets for a Linux workstation where AI coding agents, package installers and s
 - `unambient`, the operator's CLI: `trust`, `import`, `backup`, `restore`, `whoami`.
 - `unambient-bootstrap` (root, run once by systemd units in `systemd/`): `seal-key` seals OpenBao's static seal key to the TPM before OpenBao starts; `init` initialises OpenBao, enables KV v2, mints and seals the broker's token, writes the recovery key age-encrypted and revokes the root token. Settings: `/etc/unambient/unambient.toml` (`unambient.toml.example`).
 
+- `apparmor/`: the profiles `unambient-agent` and `unambient-agent-tools` that confine a run (`apparmor/README.md`).
+
 Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend. Until runs exist, `Trust` returns a token that the CLI stores in the caller's session keyring, and `Get` takes that token; `design.md` replaces it with the run's kernel identity.
 
 ## Install

@@ -22,6 +22,7 @@ execute_after_dh_auto_install:
 execute_after_dh_install:
 	install -D -m 0644 systemd/openbao.service.d-unambient.conf \
 	  debian/unambient/usr/lib/systemd/system/openbao.service.d/unambient.conf
+	dh_apparmor --profile-name=unambient-agent -punambient
 
 # Compat 13 does not run dh_installsysusers by itself.
 execute_before_dh_installsystemd:

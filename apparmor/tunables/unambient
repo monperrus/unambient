@@ -1,0 +1,4 @@
+# unambient's agent profiles: false = observe (each sensitive access is allowed and logged with
+# apparmor="AUDIT"), true = enforce (denied and logged with apparmor="DENIED").
+# Read the log with: journalctl -k --grep 'profile="unambient-agent'
+$unambient_enforce = false

@@ -1,1 +1,4 @@
 systemd/openbao.hcl etc/unambient/
+apparmor/unambient-agent etc/apparmor.d/
+apparmor/abstractions/unambient-agent etc/apparmor.d/abstractions/
+apparmor/tunables/unambient etc/apparmor.d/tunables/

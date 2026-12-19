@@ -7,7 +7,7 @@ set -Eeuo pipefail
 trap 'echo "test-deb: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq "${OPENBAO_DEB:?}" /out/unambient_*_all.deb > /dev/null
+apt-get install -y -qq apparmor "${OPENBAO_DEB:?}" /out/unambient_*_all.deb > /dev/null
 fails=0
 check() { # check NAME COMMAND...
   local name=$1
@@ -15,6 +15,12 @@ check() { # check NAME COMMAND...
   if "$@" > /dev/null 2>&1; then echo "PASS $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
 }
 check "system user unambient exists, with no login shell" sh -c 'getent passwd unambient | grep -q ":/usr/sbin/nologin$"'
+check "AppArmor profiles, abstraction and mode tunable are installed" \
+  test -f /etc/apparmor.d/unambient-agent -a -f /etc/apparmor.d/abstractions/unambient-agent -a -f /etc/apparmor.d/tunables/unambient
+check "the mode tunable ships in observe mode" grep -qx '$unambient_enforce = false' /etc/apparmor.d/tunables/unambient
+check "the profiles compile in observe mode" apparmor_parser -Q -K /etc/apparmor.d/unambient-agent
+check "the profiles compile in enforce mode" sh -c 'd=$(mktemp -d) && cp -r /etc/apparmor.d/. "$d" && sed -i "s/= false/= true/" "$d/tunables/unambient" && apparmor_parser -Q -K -b "$d" "$d/unambient-agent"'
+check "both profiles are defined" sh -c '[ "$(apparmor_parser -Q -K -N /etc/apparmor.d/unambient-agent | sort | tr "\n" " ")" = "unambient-agent unambient-agent-tools " ]'
 check "group openbao exists (from the openbao package)" getent group openbao
 check "the three commands answer --help" sh -c 'unambient --help && unambientd --help && unambient-bootstrap --help'
 check "their man pages are in the package" sh -c 'for c in unambient unambientd unambient-bootstrap; do dpkg -L unambient | grep -qx "/usr/share/man/man1/$c.1.gz"; done'
