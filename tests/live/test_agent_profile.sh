@@ -12,8 +12,9 @@ in_agent() { aa-exec -p unambient-agent -- "$@"; }
 in_tools() { aa-exec -p unambient-agent-tools -- "$@"; }
 logged() { journalctl -k --since "@$t0" --no-pager -q --grep "apparmor=\"$1\".*profile=\"$2\".*$3" | grep -q .; }
 
-grep -q -x "unambient-agent (enforce)" /sys/kernel/security/apparmor/profiles ||
-  { echo "test_agent_profile: profile unambient-agent is not loaded" >&2; exit 1; }
+# /sys/kernel/security/apparmor/profiles is root-only: aa-exec fails on a profile that is not loaded.
+aa-exec -p unambient-agent -- true 2> /dev/null ||
+  { echo "test_agent_profile: profile unambient-agent is not loaded (as root: apt upgrade, or apparmor_parser -r /etc/apparmor.d/unambient-agent)" >&2; exit 1; }
 if grep -q -E '^\$unambient_enforce = true' /etc/apparmor.d/tunables/unambient; then mode=enforce verdict=DENIED; else mode=observe verdict=AUDIT; fi
 echo "mode: $mode"
 t0=$(date +%s)
