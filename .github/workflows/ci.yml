@@ -19,7 +19,7 @@ jobs:
       - name: age and OpenBao (pinned .deb, checked against its sha256)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q age
+          sudo apt-get install -y -q age keyutils
           deb="openbao_${OPENBAO_VERSION}_linux_amd64.deb"
           curl -sSfL --proto '=https' -o "$RUNNER_TEMP/$deb" \
             "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/$deb"
