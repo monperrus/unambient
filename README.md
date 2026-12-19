@@ -5,6 +5,22 @@ Secrets for a Linux workstation where AI coding agents, package installers and s
 - [design.md](design.md): the design.
 - [prior-art-package-managers.md](prior-art-package-managers.md): how package ecosystems address the same problem.
 
-Status: design and a working prototype; packaging as a Debian package and a NixOS module is in progress.
+## What the code does
+
+- `unambientd`, the broker (system user `unambient`, a virtual console as its trusted input, Varlink on `/run/unambient/trust.sock`):
+  - `Trust`: shows a repo's `secretspec.toml`, its diff and a four-word code on the console; on `yes`, writes the repo's OpenBao policy.
+  - `Import`, `Backup`, `Restore`: write an item after console approval, export every item age-encrypted to fixed recipients (X25519 and `age-plugin-yubikey` P-256, implemented without the age binary), write back a decrypted backup after one approval.
+  - `WhoAmI`: the caller's workload identity read from the kernel: uid (`SO_PEERCRED`), AppArmor label (`SO_PEERSEC`), run unit (`SO_PEERPIDFD` and the cgroup of a root-owned `run-*.service`).
+- `unambient`, the operator's CLI: `trust`, `import`, `backup`, `restore`, `whoami`.
+
+Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, packaging. Until `Get` exists, `Trust` returns a token that the CLI stores in the caller's session keyring, which `design.md` replaces.
+
+## Development
+
+```
+uv venv && uv pip install -e '.[dev]'
+.venv/bin/python -m pytest      # the broker tests start an OpenBao dev server: needs `bao` and `age` on PATH
+.venv/bin/ruff check . && .venv/bin/mypy unambient
+```
 
 License: MIT.

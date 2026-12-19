@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "unambient"
+version = "0.1.0"
+description = "Secrets for agents, package installers and jobs sharing one Linux uid, without ambient authority"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [{ name = "Martin Monperrus" }]
+dependencies = ["cryptography>=42"]
+
+[project.scripts]
+unambient = "unambient._cli:main"
+unambientd = "unambient._broker:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov>=5", "mypy>=1.10", "ruff>=0.5"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["unambient"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=unambient --cov-report=term-missing:skip-covered"
+
+[tool.ruff]
+line-length = 130
+target-version = "py312"
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+warn_unused_ignores = true

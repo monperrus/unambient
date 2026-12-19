@@ -1,0 +1,721 @@
+"""unambientd: approve a repo's secretspec.toml on the text console, then grant it its secrets in OpenBao.
+
+The broker. It runs as system user `unambient`, with a virtual console (tty12 by default) as its
+stdin and stdout (systemd TTYPath=), and speaks Varlink on /run/unambient/trust.sock (interface
+org.unambient.Trust):
+
+    Trust(common_dir, manifest) -> code (first reply, with "more"), then token, sha256, policy, ttl
+    Import(service, name, value) -> code (first reply, with "more"), then version
+    Backup() -> backup (base64 of an age file), items, recipients
+    Restore(items) -> code (first reply, with "more"), then written, unchanged
+    WhoAmI() -> uid, label, unit (the caller's workload identity)
+    errors: InvalidManifest, InvalidItem, Refused, Timeout, NoRecipients
+
+A Trust call shows on the console who asked (pid, command line, terminal, and a red flag when the caller
+descends from an agent session), the repo, the diff from its last trusted manifest, the secrets
+granted, and a 4-word code that the caller also shows in the operator's terminal. Nothing typed
+before the prompt counts. On `yes`, unambientd writes the repo's policy (read-only on
+kv/data/agents/<service>/<name> for each [agent.access] entry) and creates a trust token through the
+token role agent-trust: TTL 8 h, metadata common_dir, manifest_sha256, unattended_max. Its own
+OpenBao token (policy unambientd, periodic) comes from the systemd credential unambient.bao-token.
+
+An Import call (from `unambient import`, which reads the value from the operator's Secret Service, to migrate it)
+shows on the console who asked, the item, the value's length (never the value), whether it replaces a
+stored version, the projects whose trusted manifest grants it, and a code. On `yes` it writes the
+value to kv/data/agents/<service>/<name>.
+
+A Backup call needs no approval: it reads every item under kv/data/agents/ (latest version) and
+returns them as one JSON document age-encrypted to the recipients in UNAMBIENT_BACKUP_RECIPIENTS
+(default /etc/unambient/backup-recipients.txt, root-owned; a caller cannot choose them), so a caller only ever gets ciphertext. A Restore call takes the items of
+a decrypted backup (`age -d ... | unambient restore -`) and, after one approval on the console that lists
+each item as new, replacing a version, or unchanged, writes the new and changed ones. unambientd's token may read values:
+it could already grant itself any repo-* policy and mint a token for it.
+
+    unambientd serve [--console PATH]     the daemon (default console: stdin/stdout)
+    unambientd policy                     with BAO_TOKEN=<root>: write policy unambientd and role agent-trust
+    unambientd bootstrap                  the same, then print a new periodic unambientd token on stdout
+
+Environment: BAO_ADDR (default unix:///run/openbao/openbao.sock), UNAMBIENT_SOCKET (default
+/run/unambient/trust.sock), STATE_DIRECTORY (default /var/lib/unambient), CREDENTIALS_DIRECTORY,
+UNAMBIENT_BACKUP_RECIPIENTS.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import difflib
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import secrets
+import select
+import socket
+import struct
+import sys
+import termios
+import threading
+import time
+import tomllib
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import quote
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+IFACE = "org.unambient.Trust"
+ROLE = "agent-trust"
+TRUST_TTL = "8h"
+UNATTENDED_MAX_DEFAULT = "7d"
+BACKUP_RECIPIENTS = "/etc/unambient/backup-recipients.txt"
+BACKUP_FORMAT = "unambient-backup/1"
+BACKUP_FORMATS_READ = (BACKUP_FORMAT, "secretd-backup/1")  # secretd-backup/1: the prototype's name, same layout
+ANSWER_TIMEOUT = 300
+RED, BOLD, RESET = "\033[1;31m", "\033[1m", "\033[0m"
+# A policy path is matched as a glob: `*` and `+` would widen a grant, quotes would break the HCL.
+SAFE_PART = re.compile(r"^[A-Za-z0-9@._:/ -]+$")
+AGENT_ANCESTORS = ("agent-launch", "claude", "codex", "agentknit")
+
+WORDS = """apple arrow badge baker bamboo banjo barn basil beach bean bear beaver bell bench berry bird
+bison blade blanket bloom boat bolt bone book boot bottle bowl box branch bread brick bridge brook broom
+brush bucket bull bunny butter cabin cactus cake camel camera candle canoe canyon card carrot castle cat
+cedar chair chalk cheese cherry chess chicken chimney circle clam cliff clock cloud clover coat cobra
+coconut coffee comet compass copper coral corn cotton cow crab crane crayon cricket crow crown cup daisy
+deer desert diamond dock dog dolphin donkey door dove dragon drum duck eagle earth easel elbow elk ember
+engine fabric falcon feather fence fern ferry field fig finch fire fish flag flame flute fog forest fork
+fossil fox frog garden garlic gate gecko ginger glass globe goat gold goose grape grass gravel guitar
+hammer harbor harp hat hawk hazel helmet heron hill honey horse house iris island ivory jacket jade jar
+jelly kayak kettle key kite kiwi koala ladder lake lamp lantern leaf lemon lily lime lion lizard llama
+lobster lotus maple marble meadow melon mint mirror mole moon moose moss moth mountain mouse mule nest
+nickel oak oar ocean olive onion orange orchid otter owl paddle panda paper parrot peach pear pebble
+pelican pencil pepper piano pigeon pillow pine planet plum pony poppy potato pumpkin quail quartz rabbit
+radish rain raven reed ribbon river robin rocket rose saddle sail salmon sand scarf seal shell sheep
+shovel silver skunk sled snail snow sock spider spoon squid star stone stork straw sugar swan""".split()  # noqa: SIM905
+assert len(WORDS) == 256 and len(set(WORDS)) == 256
+
+
+class TrustError(Exception):
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
+
+
+# ---------------------------------------------------------------- OpenBao over HTTP or a unix socket
+
+class NotFound(RuntimeError):
+    pass
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float = 30) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.unix_path)
+
+
+class Bao:
+    def __init__(self, addr: str, token: str) -> None:
+        self.addr, self.token = addr, token
+
+    def _conn(self) -> http.client.HTTPConnection:
+        if self.addr.startswith("unix://"):
+            return _UnixHTTPConnection(self.addr[len("unix://"):])
+        host = self.addr.split("://", 1)[1]
+        return http.client.HTTPConnection(host, timeout=30)
+
+    def call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        conn = self._conn()
+        try:
+            conn.request(method, f"/v1/{path}", body=json.dumps(body) if body is not None else None,
+                         headers={"X-Vault-Token": self.token, "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+        finally:
+            conn.close()
+        if resp.status == 404:
+            raise NotFound(f"OpenBao {method} {path}: HTTP 404")
+        if resp.status >= 400:
+            raise RuntimeError(f"OpenBao {method} {path}: HTTP {resp.status} {data[:200]!r}")
+        return json.loads(data) if data else {}
+
+
+# ---------------------------------------------------------------- age encryption (Backup)
+# unambientd runs as system user unambient under python3 -I: no age binary or plugin is on its path, so it writes the age
+# v1 format itself (https://age-encryption.org/v1) with python3-cryptography, for two recipient
+# types: X25519 (age1...) and age-plugin-yubikey's piv-p256 (age1yubikey1...), whose stanza needs only
+# the recipient's public key to write. tests/test_broker.py decrypts the output with the age binary.
+
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _bech32_decode(s: str) -> tuple[str, bytes]:
+    s = s.lower()
+    hrp, _, data = s.rpartition("1")
+    vals = [BECH32.index(c) for c in data]
+    chk = 1
+    for v in [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + vals:
+        top, chk = chk >> 25, (chk & 0x1FFFFFF) << 5 ^ v
+        for i, g in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            chk ^= g if top >> i & 1 else 0
+    if not hrp or len(vals) < 6 or chk != 1:
+        raise ValueError(f"bad bech32 checksum in {s[:16]}...")
+    acc, bits, out = 0, 0, bytearray()
+    for v in vals[:-6]:
+        acc, bits = acc << 5 | v, bits + 5
+        if bits >= 8:
+            bits -= 8
+            out.append(acc >> bits & 0xFF)
+    return hrp, bytes(out)
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode().rstrip("=")
+
+
+def _hkdf(ikm: bytes, salt: bytes, info: bytes) -> bytes:
+    return HKDF(hashes.SHA256(), 32, salt, info).derive(ikm)
+
+
+def _stanza(recipient: str, file_key: bytes) -> tuple[list[str], bytes]:
+    """(stanza type and arguments, wrapped file key) for one recipient."""
+    hrp, key = _bech32_decode(recipient)
+    if hrp == "age" and len(key) == 32:
+        eph = X25519PrivateKey.generate()
+        share = eph.public_key().public_bytes_raw()
+        wrap = _hkdf(eph.exchange(X25519PublicKey.from_public_bytes(key)), share + key, b"age-encryption.org/v1/X25519")
+        return ["X25519", _b64(share)], ChaCha20Poly1305(wrap).encrypt(b"\0" * 12, file_key, None)
+    if hrp == "age1yubikey" and len(key) == 33:
+        pk = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key)
+        eph_ec = ec.generate_private_key(ec.SECP256R1())
+        epk = eph_ec.public_key().public_bytes(Encoding.X962, PublicFormat.CompressedPoint)
+        wrap = _hkdf(eph_ec.exchange(ec.ECDH(), pk), epk + key, b"piv-p256")
+        return (["piv-p256", _b64(hashlib.sha256(key).digest()[:4]), _b64(epk)],
+                ChaCha20Poly1305(wrap).encrypt(b"\0" * 12, file_key, None))
+    raise ValueError(f"unsupported age recipient {recipient[:16]}...")
+
+
+def age_encrypt(plaintext: bytes, recipients: list[str]) -> bytes:
+    if not recipients:
+        raise ValueError("no recipient")
+    file_key = os.urandom(16)
+    header = "age-encryption.org/v1\n"
+    for r in recipients:
+        args, body = _stanza(r, file_key)
+        b = _b64(body)
+        header += "-> " + " ".join(args) + "\n" + "".join(b[i:i + 64] + "\n" for i in range(0, len(b), 64))
+        if len(b) % 64 == 0:
+            header += "\n"
+    header += "---"
+    mac = hmac.new(_hkdf(file_key, b"", b"header"), header.encode(), "sha256").digest()
+    out = bytearray((header + " " + _b64(mac) + "\n").encode())
+    nonce = os.urandom(16)
+    out += nonce
+    aead = ChaCha20Poly1305(_hkdf(file_key, nonce, b"payload"))
+    chunks = [plaintext[i:i + 65536] for i in range(0, len(plaintext), 65536)] or [b""]
+    for n, chunk in enumerate(chunks):
+        last = n == len(chunks) - 1
+        out += aead.encrypt(n.to_bytes(11, "big") + (b"\1" if last else b"\0"), chunk, None)
+    return bytes(out)
+
+
+def read_recipients(path: Path) -> list[str]:
+    return [ln.strip() for ln in path.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+# ---------------------------------------------------------------- manifest -> policy
+
+def policy_name(common_dir: str) -> str:
+    return "repo-" + hashlib.sha256(common_dir.encode()).hexdigest()[:16]
+
+
+def grants(manifest: str) -> list[tuple[str, str, str]]:
+    """(service, name, mode) of each [agent.access] entry; InvalidManifest on anything unsafe."""
+    try:
+        doc = tomllib.loads(manifest)
+    except tomllib.TOMLDecodeError as e:
+        raise TrustError("InvalidManifest", f"not TOML: {e}") from e
+    out = []
+    for key, entry in sorted(doc.get("agent", {}).get("access", {}).items()):
+        service, name, mode = entry.get("service", ""), entry.get("name", ""), entry.get("mode", "")
+        for part in (service, name):
+            safe_part(part, f"[agent.access.{key!r}]")
+        out.append((service, name, mode))
+    return out
+
+
+def safe_part(part: str, where: str, error: str = "InvalidManifest") -> None:
+    if not part or not SAFE_PART.match(part) or ".." in part:
+        raise TrustError(error, f"{where}: unsafe service or name {part!r}")
+
+
+def kv_path(service: str, name: str) -> str:
+    """The item's path under kv/data/ or kv/metadata/, URL-quoted (names may hold spaces or @)."""
+    return quote(f"agents/{service}/{name}", safe="/")
+
+
+def policy_hcl(entries: list[tuple[str, str, str]]) -> str:
+    lines = [f'path "kv/data/agents/{s}/{n}" {{\n  capabilities = ["read"]\n}}' for s, n, _ in entries]
+    return "\n".join(lines) + "\n" if lines else "# no secret granted\n"
+
+
+# ---------------------------------------------------------------- who is asking
+
+def peer_pid(conn: socket.socket) -> tuple[int, int]:
+    pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    return pid, uid
+
+
+SO_PEERPIDFD = 77  # Linux 6.5; Python's socket module has no name for it yet
+RUN_UNIT = re.compile(r"^/system\.slice/(run-[A-Za-z0-9_-]+\.service)(?:/.*)?$")
+
+
+def pidfd_pid(pidfd: int, proc: Path = Path("/proc")) -> int:
+    """The pid a pidfd refers to, or a value <= 0 once that process has exited (fdinfo Pid: -1 or 0)."""
+    for line in (proc / "self" / "fdinfo" / str(pidfd)).read_text().splitlines():
+        if line.startswith("Pid:"):
+            return int(line.split()[1])
+    return -1
+
+
+def run_unit(cgroup: str, owner_uid: Any = None, cgroot: Path = Path("/sys/fs/cgroup")) -> str | None:
+    """The run unit (`run-<id>.service` in system.slice) of a cgroup v2 path, if its cgroup is root-owned.
+
+    System unit cgroups are created by PID 1 and owned by root, so no user process can join them;
+    a same-named cgroup delegated to a user (under user.slice) does not match."""
+    m = RUN_UNIT.match(cgroup)
+    if not m:
+        return None
+    uid = owner_uid(cgroup) if owner_uid else (cgroot / cgroup.lstrip("/")).stat().st_uid
+    return m.group(1) if uid == 0 else None
+
+
+def peer_identity(conn: socket.socket, proc: Path = Path("/proc"), owner_uid: Any = None) -> dict[str, Any]:
+    """The caller's user (SO_PEERCRED), tool (AppArmor label, SO_PEERSEC) and run (SO_PEERPIDFD -> cgroup).
+
+    The pidfd pins the caller's process: its pid is read, then the pid's cgroup, then the pid again;
+    if the process exited in between, its pid may have been reused by another process, and the run
+    is unknown (None) rather than someone else's."""
+    _pid, uid = peer_pid(conn)
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, 256)
+        label = raw.split(b"\0", 1)[0].decode()
+    except OSError:
+        label = ""
+    label = re.sub(r" \((enforce|complain|kill|unconfined|prompt)\)$", "", label)
+    unit = None
+    try:
+        pidfd = conn.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+    except OSError:
+        return {"uid": uid, "label": label, "unit": None}
+    try:
+        pid = pidfd_pid(pidfd, proc)
+        if pid > 0:
+            try:
+                lines = (proc / str(pid) / "cgroup").read_text().splitlines()
+            except OSError:
+                lines = []
+            cgroup = next((x[3:] for x in lines if x.startswith("0::")), "")
+            if pidfd_pid(pidfd, proc) == pid:
+                unit = run_unit(cgroup, owner_uid)
+    finally:
+        os.close(pidfd)
+    return {"uid": uid, "label": label, "unit": unit}
+
+
+def tty_name(tty_nr: int) -> str:
+    """The terminal of a /proc/<pid>/stat tty_nr: pts/N, ttyN, or none."""
+    major, minor = (tty_nr >> 8) & 0xFFF, (tty_nr & 0xFF) | ((tty_nr >> 12) & 0xFFF00)
+    if 136 <= major <= 143:
+        return f"pts/{(major - 136) * 256 + minor}"
+    if major == 4 and minor < 64:
+        return f"tty{minor}"
+    return "none" if tty_nr == 0 else f"{major}:{minor}"
+
+
+def requester(pid: int, proc: Path = Path("/proc")) -> dict[str, Any]:
+    """The caller's command line and terminal, and the agent-session ancestors among its parents."""
+    def read(p: int, field: str) -> str:
+        try:
+            return (proc / str(p) / field).read_bytes().decode(errors="replace")
+        except OSError:
+            return ""
+
+    def stat(p: int) -> list[str]:  # the fields after "(comm)": state, ppid, pgrp, session, tty_nr, ...
+        raw = read(p, "stat")
+        return raw[raw.rindex(")") + 2:].split() if ")" in raw else []
+    fields = stat(pid)
+    agents, p, seen = [], pid, set()
+    while p > 1 and p not in seen:
+        seen.add(p)
+        comm = read(p, "comm").strip()
+        if comm.startswith(AGENT_ANCESTORS):
+            agents.append(f"{comm}[{p}]")
+        st = stat(p)
+        p = int(st[1]) if len(st) > 1 else 0
+    return {"pid": pid, "cmdline": read(pid, "cmdline").replace("\0", " ").strip()[:300],
+            "tty": tty_name(int(fields[4])) if len(fields) > 4 else "none", "agent_ancestors": agents}
+
+
+# ---------------------------------------------------------------- the console
+
+class Console:
+    def __init__(self, fin: TextIO, fout: TextIO) -> None:
+        self.fin, self.fout = fin, fout
+
+    def show(self, text: str) -> None:
+        self.fout.write("\033[2J\033[H" + text)
+        self.fout.flush()
+
+    def ask(self, prompt: str, timeout: float) -> str | None:
+        """The line typed after the prompt, or None on timeout. Input typed before it is discarded."""
+        fd = self.fin.fileno()
+        if os.isatty(fd):
+            termios.tcflush(fd, termios.TCIFLUSH)
+        else:  # tests: drain what is already there
+            while select.select([fd], [], [], 0)[0]:
+                if not os.read(fd, 4096):
+                    break
+        self.fout.write(prompt)
+        self.fout.flush()
+        if not select.select([fd], [], [], timeout)[0]:
+            return None
+        return self.fin.readline().strip()
+
+
+def code_words() -> str:
+    return " ".join(secrets.choice(WORDS) for _ in range(4))
+
+
+def who(req: dict[str, Any]) -> str:
+    ancestors = req["agent_ancestors"]
+    flag = (f"{RED}REQUEST FROM AN AGENT SESSION: {', '.join(ancestors)}{RESET}\n" if ancestors
+            else "no agent session among the requester's parents\n")
+    return f"requester  pid {req['pid']}, terminal {req['tty']}\n           {req['cmdline']}\n{flag}"
+
+
+def render_import(req: dict[str, Any], service: str, name: str, length: int, version: int,
+                  granted_in: list[str], code: str) -> str:
+    stored = f"replaces stored version {version}" if version else "new: nothing stored yet"
+    projects = ", ".join(granted_in) or "none (no trusted manifest grants it yet)"
+    return (f"{BOLD}unambient: import request{RESET}\n\n"
+            f"item       {service}/{name}\nvalue      {length} characters, read from the Secret Service by the requester\n"
+            f"store      {stored}\ngranted in {projects}\n{who(req)}\n"
+            f"code: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
+
+
+def render_restore(req: dict[str, Any], plan: list[tuple[str, str]], code: str) -> str:
+    lines = "\n".join(f"  {state:<22} {path}" for path, state in plan)
+    todo = sum(1 for _, state in plan if state != "unchanged")
+    return (f"{BOLD}unambient: restore request{RESET}\n\n{len(plan)} items from a backup, {todo} to write:\n"
+            f"{lines}\n{who(req)}\ncode: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
+
+
+def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list[str],
+           entries: list[tuple[str, str, str]], unattended_max: str, first: bool) -> str:
+    granted = "\n".join(f"  {s}/{n} ({m})" for s, n, m in entries) or "  (none)"
+    return (f"{BOLD}unambient: trust request{RESET}\n\n"
+            f"repo       {common_dir}\nmanifest   sha256 {sha[:16]}…\n"
+            f"{who(req)}\n"
+            f"secrets granted to agent sessions there (trust {TRUST_TTL}, unattended up to {unattended_max}):\n"
+            f"{granted}\n\n"
+            + ("first trust of this repo; the manifest:\n" if first else "changes since the last trusted manifest:\n")
+            + ("\n".join(diff[:40]) or "  (none: same manifest)") + "\n\n"
+            f"code: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
+
+
+# ---------------------------------------------------------------- the service
+
+class Broker:
+    def __init__(self, bao: Bao, console: Console, state: Path, timeout: float = ANSWER_TIMEOUT,
+                 recipients: Path = Path(BACKUP_RECIPIENTS)) -> None:
+        self.bao, self.console, self.state, self.timeout = bao, console, state, timeout
+        self.recipients = recipients
+        self.lock = threading.Lock()  # one request on the console at a time
+
+    def trusted_path(self, common_dir: str) -> Path:
+        return self.state / "trusted" / (policy_name(common_dir) + ".toml")
+
+    def trust(self, common_dir: str, manifest: str, req: dict[str, Any], send_code: Any) -> dict[str, Any]:
+        if not common_dir.startswith("/") or "\n" in common_dir:
+            raise TrustError("InvalidManifest", "common_dir must be an absolute path")
+        entries = grants(manifest)
+        unattended_max = str(tomllib.loads(manifest).get("agent", {}).get("unattended_max", UNATTENDED_MAX_DEFAULT))
+        sha = hashlib.sha256(manifest.encode()).hexdigest()
+        prev = self.trusted_path(common_dir)
+        diff = list(difflib.unified_diff(prev.read_text().splitlines() if prev.exists() else [],
+                                         manifest.splitlines(), "trusted", "requested", lineterm="", n=1))
+        code = code_words()
+        send_code(code)
+        with self.lock:
+            self.console.show(render(req, common_dir, sha, code, diff, entries, unattended_max, not prev.exists()))
+            answer = self.console.ask("type yes to approve, anything else to refuse: ", self.timeout)
+            if answer is None:
+                self.console.show("timed out: refused\n")
+                raise TrustError("Timeout", "no answer on the console")
+            if answer != "yes":
+                self.console.show("refused\n")
+                raise TrustError("Refused", "refused on the console")
+            name = policy_name(common_dir)
+            self.bao.call("PUT", f"sys/policies/acl/{name}", {"policy": policy_hcl(entries)})
+            tok = self.bao.call("POST", f"auth/token/create/{ROLE}", {
+                "policies": [name], "ttl": TRUST_TTL, "display_name": f"trust-{name}",
+                "meta": {"common_dir": common_dir, "manifest_sha256": sha, "unattended_max": unattended_max}})
+            prev.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            prev.write_text(manifest)
+            self.console.show(f"approved: {common_dir}\nswitch back with Ctrl+Alt+F7\n")
+        return {"token": tok["auth"]["client_token"], "sha256": sha, "policy": name, "ttl": TRUST_TTL}
+
+
+    def granted_in(self, service: str, name: str) -> list[str]:
+        """Project names of the trusted manifests that grant service/name."""
+        out = []
+        for p in sorted((self.state / "trusted").glob("*.toml")):
+            text = p.read_text()
+            try:
+                if any((s, n) == (service, name) for s, n, _ in grants(text)):
+                    out.append(str(tomllib.loads(text).get("project", {}).get("name", p.stem)))
+            except TrustError:
+                continue
+        return out
+
+    def import_item(self, service: str, name: str, value: Any, req: dict[str, Any], send_code: Any) -> dict[str, Any]:
+        safe_part(service, "service", "InvalidItem")
+        safe_part(name, "name", "InvalidItem")
+        if not isinstance(value, str) or not 0 < len(value) <= 65536:
+            raise TrustError("InvalidItem", "the value must be 1 to 65536 characters")
+        path = kv_path(service, name)
+        try:
+            version = int(self.bao.call("GET", f"kv/metadata/{path}")["data"]["current_version"])
+        except NotFound:
+            version = 0
+        code = code_words()
+        send_code(code)
+        with self.lock:
+            self.console.show(render_import(req, service, name, len(value), version,
+                                            self.granted_in(service, name), code))
+            answer = self.console.ask("type yes to import, anything else to refuse: ", self.timeout)
+            if answer is None:
+                self.console.show("timed out: refused\n")
+                raise TrustError("Timeout", "no answer on the console")
+            if answer != "yes":
+                self.console.show("refused\n")
+                raise TrustError("Refused", "refused on the console")
+            out = self.bao.call("POST", f"kv/data/{path}", {"data": {"value": value}})
+            new = int(out["data"]["version"])
+            self.console.show(f"imported: {service}/{name} (version {new})\nswitch back with Ctrl+Alt+F7\n")
+        return {"version": new}
+
+
+    def restore(self, items: Any, req: dict[str, Any], send_code: Any) -> dict[str, Any]:
+        if not isinstance(items, list) or not items:
+            raise TrustError("InvalidItem", "items must be a non-empty list")
+        todo: list[tuple[str, dict[str, str]]] = []
+        plan: list[tuple[str, str]] = []
+        for it in items:
+            service, name, data = (it.get("service"), it.get("name"), it.get("data")) if isinstance(it, dict) else (None,) * 3
+            if not isinstance(service, str) or not isinstance(name, str):
+                raise TrustError("InvalidItem", "each item needs service and name")
+            safe_part(service, "service", "InvalidItem")
+            safe_part(name, "name", "InvalidItem")
+            if (not isinstance(data, dict) or not data or not all(isinstance(k, str) and isinstance(v, str) and len(v) <= 65536
+                                                                  for k, v in data.items())):
+                raise TrustError("InvalidItem", f"{service}/{name}: data must map names to strings of at most 65536 characters")
+            path = kv_path(service, name)
+            try:
+                current = self.bao.call("GET", f"kv/data/{path}")["data"]
+                state = ("unchanged" if current["data"] == data
+                         else f"replaces version {current['metadata']['version']}")
+            except NotFound:
+                state = "new"
+            plan.append((f"{service}/{name}", state))
+            if state != "unchanged":
+                todo.append((path, data))
+        code = code_words()
+        send_code(code)
+        with self.lock:
+            self.console.show(render_restore(req, plan, code))
+            answer = self.console.ask("type yes to restore, anything else to refuse: ", self.timeout)
+            if answer is None:
+                self.console.show("timed out: refused\n")
+                raise TrustError("Timeout", "no answer on the console")
+            if answer != "yes":
+                self.console.show("refused\n")
+                raise TrustError("Refused", "refused on the console")
+            for path, data in todo:
+                self.bao.call("POST", f"kv/data/{path}", {"data": data})
+            self.console.show(f"restored: {len(todo)} written, {len(plan) - len(todo)} unchanged\n"
+                              "switch back with Ctrl+Alt+F7\n")
+        return {"written": len(todo), "unchanged": len(plan) - len(todo)}
+
+    def kv_items(self, prefix: str = "agents/") -> list[str]:
+        """Every item path under kv/metadata/<prefix>, depth first, unquoted."""
+        try:
+            keys = self.bao.call("GET", f"kv/metadata/{quote(prefix, safe='/')}?list=true")["data"]["keys"]
+        except NotFound:
+            return []
+        out: list[str] = []
+        for k in sorted(keys):
+            out += self.kv_items(prefix + k) if k.endswith("/") else [prefix + k]
+        return out
+
+    def backup(self) -> dict[str, Any]:
+        try:
+            recipients = read_recipients(self.recipients)
+        except OSError as e:
+            raise TrustError("NoRecipients", f"cannot read {self.recipients}: {e.strerror}") from e
+        if not recipients:
+            raise TrustError("NoRecipients", f"no recipient in {self.recipients}")
+        items = []
+        for path in self.kv_items():
+            d = self.bao.call("GET", f"kv/data/{quote(path, safe='/')}")["data"]
+            service, name = path.removeprefix("agents/").split("/", 1)
+            items.append({"path": path, "service": service, "name": name, "data": d["data"],
+                          "version": d["metadata"]["version"], "created_time": d["metadata"]["created_time"]})
+        doc = json.dumps({"format": BACKUP_FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          "items": items}).encode()
+        ct, n = age_encrypt(doc, recipients), len(items)
+        del doc, items
+        return {"backup": base64.b64encode(ct).decode(), "items": n, "recipients": recipients}
+
+
+def handle(conn: socket.socket, td: Broker) -> None:
+    """One Varlink connection: NUL-terminated JSON messages."""
+    buf = b""
+    with conn:
+        while True:
+            while b"\0" not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+            raw, buf = buf.split(b"\0", 1)
+            msg = json.loads(raw)
+            method, params = msg.get("method", ""), msg.get("parameters", {})
+
+            def reply(obj: dict[str, Any]) -> None:
+                conn.sendall(json.dumps(obj).encode() + b"\0")
+            if method == "org.varlink.service.GetInfo":
+                reply({"parameters": {"vendor": "unambient", "product": "unambientd", "version": "1",
+                                      "url": "", "interfaces": ["org.varlink.service", IFACE]}})
+            elif method == f"{IFACE}.WhoAmI":
+                reply({"parameters": peer_identity(conn)})
+            elif method == f"{IFACE}.Backup":
+                try:
+                    reply({"parameters": td.backup()})
+                except TrustError as e:
+                    reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
+            elif method in (f"{IFACE}.Trust", f"{IFACE}.Import", f"{IFACE}.Restore"):
+                pid, _uid = peer_pid(conn)
+
+                def send_code(code: str, more: bool = bool(msg.get("more"))) -> None:
+                    if more:
+                        reply({"parameters": {"code": code}, "continues": True})
+                try:
+                    if method == f"{IFACE}.Trust":
+                        out = td.trust(params.get("common_dir", ""), params.get("manifest", ""), requester(pid),
+                                       send_code)
+                    elif method == f"{IFACE}.Restore":
+                        out = td.restore(params.get("items"), requester(pid), send_code)
+                    else:
+                        out = td.import_item(params.get("service", ""), params.get("name", ""),
+                                             params.get("value"), requester(pid), send_code)
+                    reply({"parameters": out})
+                except TrustError as e:
+                    reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
+            else:
+                reply({"error": "org.varlink.service.MethodNotFound", "parameters": {"method": method}})
+
+
+def serve(td: Broker, sock_path: str, renew_every: float = 3600) -> None:
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    os.chmod(sock_path, 0o666)  # anyone may ask; only the console approves
+    srv.listen(8)
+
+    def renew() -> None:
+        while True:
+            time.sleep(renew_every)
+            try:
+                td.bao.call("POST", "auth/token/renew-self", {})
+            except Exception as e:  # noqa: BLE001 - keep serving; the journal shows it
+                print(f"unambientd: token renewal failed: {e}", file=sys.stderr)
+    threading.Thread(target=renew, daemon=True).start()
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle, args=(conn, td), daemon=True).start()
+
+
+# ---------------------------------------------------------------- bootstrap (run once by the install script)
+
+BROKER_POLICY = """path "sys/policies/acl/repo-*" {
+  capabilities = ["create", "update", "read"]
+}
+path "auth/token/create/agent-trust" {
+  capabilities = ["update"]
+}
+path "kv/data/agents/*" {
+  capabilities = ["create", "update", "read"]
+}
+path "kv/metadata/agents/*" {
+  capabilities = ["read", "list"]
+}
+"""
+
+
+def write_policy(root: Bao) -> None:
+    """Policy unambientd and role agent-trust; idempotent, so every install runs it."""
+    root.call("PUT", "sys/policies/acl/unambientd", {"policy": BROKER_POLICY})
+    root.call("POST", f"auth/token/roles/{ROLE}", {
+        "allowed_policies_glob": ["repo-*"], "disallowed_policies": ["root", "unambientd"], "orphan": True,
+        "renewable": False, "token_explicit_max_ttl": TRUST_TTL, "token_type": "service"})
+
+
+def bootstrap(root: Bao) -> str:
+    write_policy(root)
+    tok = root.call("POST", "auth/token/create-orphan", {"policies": ["unambientd"], "period": "768h",  # 32 days: survives a laptop that is off; unambientd renews hourly
+                                                         "display_name": "unambientd"})
+    return str(tok["auth"]["client_token"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["serve", "policy", "bootstrap"])
+    ap.add_argument("--console", help="serve: a terminal device instead of stdin/stdout")
+    args = ap.parse_args(argv)
+    addr = os.environ.get("BAO_ADDR", "unix:///run/openbao/openbao.sock")
+    if args.command == "policy":
+        write_policy(Bao(addr, os.environ["BAO_TOKEN"]))
+        return 0
+    if args.command == "bootstrap":
+        sys.stdout.write(bootstrap(Bao(addr, os.environ["BAO_TOKEN"])))
+        return 0
+    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "unambient.bao-token").read_text().strip()
+    if args.console:
+        fin: TextIO = open(args.console, encoding="utf-8")  # noqa: SIM115 - lives as long as the daemon
+        fout: TextIO = open(args.console, "w", encoding="utf-8")  # noqa: SIM115
+    else:
+        fin, fout = sys.stdin, sys.stdout
+    td = Broker(Bao(addr, token), Console(fin, fout), Path(os.environ.get("STATE_DIRECTORY", "/var/lib/unambient")),
+                recipients=Path(os.environ.get("UNAMBIENT_BACKUP_RECIPIENTS", BACKUP_RECIPIENTS)))
+    serve(td, os.environ.get("UNAMBIENT_SOCKET", "/run/unambient/trust.sock"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
