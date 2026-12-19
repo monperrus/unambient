@@ -198,7 +198,6 @@ def _repo(tmp_path: Path) -> Path:
 def _client(rig: Rig, repo: Path, monkeypatch: pytest.MonkeyPatch, while_waiting: Any) -> tuple[int, list[Any]]:
     stored: list[Any] = []
     monkeypatch.setattr(cli, "SOCK", rig.sock)
-    monkeypatch.setattr(cli, "BAO_ADDR", rig.url)
     monkeypatch.setattr(cli, "session_keyring_is_named", lambda rd: False)
     monkeypatch.setattr(cli, "store", lambda desc, tok: stored.append((desc, tok)) or "123")
     monkeypatch.setattr(cli, "announce", lambda code: None)
@@ -435,3 +434,43 @@ def test_restore_reads_current_and_prototype_backups(monkeypatch: pytest.MonkeyP
     doc = {"format": fmt, "items": [{"service": "s", "name": "n", "data": {"value": "v"}}]}
     assert cli.restore(io.StringIO(json.dumps(doc)), "/nonexistent") == 0
     assert sent == [{"items": [{"service": "s", "name": "n", "data": {"value": "v"}}]}]
+
+
+def _approved_token(rig: Rig) -> str:
+    t, res = rig.ask(MANIFEST)
+    rig.screen_until("type yes")
+    rig.type("yes\n")
+    t.join(10)
+    return str(res["msg"]["parameters"]["token"])
+
+
+def test_get_returns_granted_items_and_null_for_the_rest(rig: Rig) -> None:
+    tok = _approved_token(rig)
+    items = [{"service": "svc", "name": "alpha"}, {"service": "svc", "name": "beta"}, {"service": "svc", "name": "absent"}]
+    msg = cli.varlink_call("Get", {"token": tok, "items": items}, lambda c: None, rig.sock)
+    p = msg["parameters"]
+    assert [i["value"] for i in p["items"]] == ["dummy-alpha", None, None]  # beta exists but is not granted
+    assert 0 < p["ttl"] <= 8 * 3600
+
+
+def test_get_refuses_a_bad_token_and_unsafe_names(rig: Rig) -> None:
+    msg = cli.varlink_call("Get", {"token": "s.nope", "items": [{"service": "svc", "name": "alpha"}]}, lambda c: None, rig.sock)
+    assert msg["error"] == "org.unambient.Trust.InvalidToken"
+    for items in ([], [{"service": "svc", "name": "../x"}], ["x"], [{"service": "s", "name": "n"}] * 101):
+        msg = cli.varlink_call("Get", {"token": "t", "items": items}, lambda c: None, rig.sock)
+        assert msg["error"] == "org.unambient.Trust.InvalidItem", items
+
+
+def test_get_with_the_broker_s_own_powers_is_impossible(rig: Rig) -> None:
+    """Get reads with the caller's token: an empty or foreign token never falls back to the broker's."""
+    msg = cli.varlink_call("Get", {"token": "", "items": [{"service": "svc", "name": "beta"}]}, lambda c: None, rig.sock)
+    assert msg["error"] == "org.unambient.Trust.InvalidToken"
+
+
+def test_revoke_ends_the_token(rig: Rig) -> None:
+    tok = _approved_token(rig)
+    cli.revoke_self(tok, rig.sock)
+    with pytest.raises(RuntimeError, match="403"):
+        broker.Bao(rig.url, tok).call("GET", "auth/token/lookup-self")
+    msg = cli.varlink_call("Revoke", {"token": tok}, lambda c: None, rig.sock)
+    assert msg["error"] == "org.unambient.Trust.InvalidToken"

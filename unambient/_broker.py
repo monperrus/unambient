@@ -9,7 +9,9 @@ org.unambient.Trust):
     Backup() -> backup (base64 of an age file), items, recipients
     Restore(items) -> code (first reply, with "more"), then written, unchanged
     WhoAmI() -> uid, label, unit (the caller's workload identity)
-    errors: InvalidManifest, InvalidItem, Refused, Timeout, NoRecipients
+    Get(token, items) -> ttl, items (each service, name, value or null), read with the caller's trust token
+    Revoke(token) -> revoked (the caller's trust token)
+    errors: InvalidManifest, InvalidItem, InvalidToken, Refused, Timeout, NoRecipients
 
 A Trust call shows on the console who asked (pid, command line, terminal, and a red flag when the caller
 descends from an agent session), the repo, the diff from its last trusted manifest, the secrets
@@ -78,6 +80,7 @@ ROLE = "agent-trust"
 TRUST_TTL = "8h"
 UNATTENDED_MAX_DEFAULT = "7d"
 BACKUP_RECIPIENTS = "/etc/unambient/backup-recipients.txt"
+MAX_GET = 100
 BACKUP_FORMAT = "unambient-backup/1"
 BACKUP_FORMATS_READ = (BACKUP_FORMAT, "secretd-backup/1")  # secretd-backup/1: the prototype's name, same layout
 ANSWER_TIMEOUT = 300
@@ -572,6 +575,44 @@ class Broker:
             out += self.kv_items(prefix + k) if k.endswith("/") else [prefix + k]
         return out
 
+    def get(self, token: Any, items: Any) -> dict[str, Any]:
+        """The items a trust token grants, read with that token: the broker adds no authority of its own.
+
+        An item the token does not grant, or that OpenBao does not hold, comes back with value null."""
+        if not isinstance(token, str) or not token:
+            raise TrustError("InvalidToken", "a trust token is required")
+        if not isinstance(items, list) or not 1 <= len(items) <= MAX_GET:
+            raise TrustError("InvalidItem", f"items must be a list of 1 to {MAX_GET}")
+        for it in items:
+            if not isinstance(it, dict):
+                raise TrustError("InvalidItem", "each item needs service and name")
+            safe_part(str(it.get("service", "")), "service", "InvalidItem")
+            safe_part(str(it.get("name", "")), "name", "InvalidItem")
+        caller = Bao(self.bao.addr, token)
+        try:
+            me = caller.call("GET", "auth/token/lookup-self")
+        except (RuntimeError, NotFound) as e:
+            raise TrustError("InvalidToken", f"OpenBao refused the token (expired or revoked?): {e}") from e
+        out = []
+        for it in items:
+            service, name = str(it["service"]), str(it["name"])
+            try:
+                data = caller.call("GET", f"kv/data/{kv_path(service, name)}")["data"]["data"]
+                value = data.get("value") if isinstance(data, dict) else None
+            except (NotFound, RuntimeError):  # not granted (403) or not stored (404)
+                value = None
+            out.append({"service": service, "name": name, "value": value})
+        return {"ttl": int(me.get("data", {}).get("ttl", 0)), "items": out}
+
+    def revoke(self, token: Any) -> dict[str, Any]:
+        if not isinstance(token, str) or not token:
+            raise TrustError("InvalidToken", "a trust token is required")
+        try:
+            Bao(self.bao.addr, token).call("POST", "auth/token/revoke-self", {})
+        except (RuntimeError, NotFound) as e:
+            raise TrustError("InvalidToken", f"OpenBao refused the token: {e}") from e
+        return {"revoked": True}
+
     def backup(self) -> dict[str, Any]:
         try:
             recipients = read_recipients(self.recipients)
@@ -613,6 +654,12 @@ def handle(conn: socket.socket, td: Broker) -> None:
                                       "url": "", "interfaces": ["org.varlink.service", IFACE]}})
             elif method == f"{IFACE}.WhoAmI":
                 reply({"parameters": peer_identity(conn)})
+            elif method in (f"{IFACE}.Get", f"{IFACE}.Revoke"):
+                try:
+                    reply({"parameters": td.get(params.get("token"), params.get("items")) if method.endswith(".Get")
+                           else td.revoke(params.get("token"))})
+                except TrustError as e:
+                    reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
             elif method == f"{IFACE}.Backup":
                 try:
                     reply({"parameters": td.backup()})

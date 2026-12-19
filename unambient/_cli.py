@@ -47,7 +47,6 @@ from pathlib import Path
 from typing import Any
 
 SOCK = os.environ.get("UNAMBIENT_SOCKET", "/run/unambient/trust.sock")
-BAO_ADDR = os.environ.get("BAO_ADDR", "unix:///run/openbao/openbao.sock")
 IFACE = "org.unambient.Trust"
 BACKUP_FORMATS_READ = ("unambient-backup/1", "secretd-backup/1")  # secretd-backup/1: the prototype's name, same layout
 USER_LINK = 0x00100000  # KEY_USR_LINK
@@ -94,10 +93,9 @@ def varlink_call(method: str, params: dict[str, Any], on_code: Any, sock_path: s
             return msg
 
 
-def revoke_self(token: str) -> None:
-    """Revoke a trust token with itself (the default policy allows auth/token/revoke-self)."""
-    subprocess.run(["bao", "token", "revoke", "-self"], env={**os.environ, "BAO_ADDR": BAO_ADDR, "BAO_TOKEN": token},
-                   check=False, capture_output=True)
+def revoke_self(token: str, sock_path: str | None = None) -> None:
+    """Have unambientd revoke a trust token with the token itself (OpenBao's socket is closed to this user)."""
+    varlink_call("Revoke", {"token": token}, lambda code: None, sock_path or SOCK)
 
 
 def store(description: str, token: str) -> str:
