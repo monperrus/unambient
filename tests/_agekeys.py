@@ -13,3 +13,12 @@ def classic_keygen(ident: Path) -> str:
         ident.unlink(missing_ok=True)
         subprocess.run(["age-keygen", "-o", str(ident)], check=True, capture_output=True)
     return subprocess.run(["age-keygen", "-y", str(ident)], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def pq_keygen(ident: Path) -> str | None:
+    """Write a post-quantum (mlkem768x25519) identity to `ident`; return its recipient, or None when this
+    age-keygen predates age 1.4 and makes X25519 keys."""
+    subprocess.run(["age-keygen", "-o", str(ident)], check=True, capture_output=True)
+    if not ident.read_text().count("AGE-SECRET-KEY-PQ-1"):
+        return None
+    return subprocess.run(["age-keygen", "-y", str(ident)], check=True, capture_output=True, text=True).stdout.strip()

@@ -13,13 +13,20 @@ jobs:
     env:
       OPENBAO_VERSION: "2.7.4"
       OPENBAO_DEB_SHA256: "7798f67147dbde874f3169ded29fa1fb9978034a5eda2f03c190e2f8e4361816"
+      AGE_VERSION: "1.4.0"
+      AGE_TGZ_SHA256: "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - name: age and OpenBao (pinned .deb, checked against its sha256)
+      - name: age (pinned release, >= 1.4 for post-quantum keys) and OpenBao (pinned .deb), checked against their sha256
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q age keyutils
+          sudo apt-get install -y -q keyutils
+          tgz="age-v${AGE_VERSION}-linux-amd64.tar.gz"
+          curl -sSfL --proto '=https' -o "$RUNNER_TEMP/$tgz" "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/$tgz"
+          echo "$AGE_TGZ_SHA256  $RUNNER_TEMP/$tgz" | sha256sum -c -
+          sudo tar -C /usr/local/bin --strip-components=1 -xzf "$RUNNER_TEMP/$tgz" age/age age/age-keygen
+          age --version
           deb="openbao_${OPENBAO_VERSION}_linux_amd64.deb"
           curl -sSfL --proto '=https' -o "$RUNNER_TEMP/$deb" \
             "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/$deb"

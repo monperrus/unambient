@@ -72,7 +72,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PublicKey,
 )
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 IFACE = "org.unambient.Trust"
@@ -158,9 +158,14 @@ class Bao:
 
 # ---------------------------------------------------------------- age encryption (Backup)
 # unambientd runs as system user unambient under python3 -I: no age binary or plugin is on its path, so it writes the age
-# v1 format itself (https://age-encryption.org/v1) with python3-cryptography, for two recipient
-# types: X25519 (age1...) and age-plugin-yubikey's piv-p256 (age1yubikey1...), whose stanza needs only
-# the recipient's public key to write. tests/test_broker.py decrypts the output with the age binary.
+# v1 format itself (https://age-encryption.org/v1, C2SP age.md) with python3-cryptography, for three
+# recipient types, whose stanzas need only the recipient's public key to write:
+#   - mlkem768x25519 (age1pq1..., age-keygen's default since age 1.4): HPKE base mode, KEM
+#     MLKEM768-X25519 = X-Wing (draft-ietf-hpke-pq-03, draft-irtf-cfrg-concrete-hybrid-kems-02),
+#     HKDF-SHA256, ChaCha20-Poly1305; needs python3-cryptography >= 47 for ML-KEM;
+#   - X25519 (age1...);
+#   - age-plugin-yubikey's piv-p256 (age1yubikey1...).
+# tests/test_broker.py and tests/test_age_interop.py decrypt the output with the age binary.
 
 BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
@@ -193,9 +198,55 @@ def _hkdf(ikm: bytes, salt: bytes, info: bytes) -> bytes:
     return HKDF(hashes.SHA256(), 32, salt, info).derive(ikm)
 
 
+# HPKE (RFC 9180) suite of the mlkem768x25519 stanza: KEM MLKEM768-X25519, KDF HKDF-SHA256, AEAD ChaCha20Poly1305.
+HPKE_SUITE = b"HPKE" + bytes.fromhex("647a") + bytes.fromhex("0001") + bytes.fromhex("0003")
+XWING_LABEL = bytes.fromhex("5c2e2f2f5e5c")  # the 6 bytes \.//^\
+MLKEM768_EK, MLKEM768_CT = 1184, 1088
+
+
+def _xwing_encaps(ek: bytes) -> tuple[bytes, bytes]:
+    """X-Wing Encaps(ek) -> (shared secret, enc): ML-KEM-768 and X25519 under the C2PRI combiner."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+    except ImportError as e:
+        raise ValueError("age1pq recipients need python3-cryptography >= 47 (ML-KEM)") from e
+    ek_pq, ek_t = ek[:MLKEM768_EK], ek[MLKEM768_EK:]
+    ss_pq, ct_pq = mlkem.MLKEM768PublicKey.from_public_bytes(ek_pq).encapsulate()
+    eph = X25519PrivateKey.generate()
+    ct_t = eph.public_key().public_bytes_raw()
+    ss_t = eph.exchange(X25519PublicKey.from_public_bytes(ek_t))
+    ss = hashlib.sha3_256(ss_pq + ss_t + ct_t + ek_t + XWING_LABEL).digest()
+    return ss, ct_pq + ct_t
+
+
+def _hpke_labeled_extract(salt: bytes, label: bytes, ikm: bytes) -> bytes:
+    return hmac.new(salt or b"\0" * 32, b"HPKE-v1" + HPKE_SUITE + label + ikm, "sha256").digest()
+
+
+def _hpke_labeled_expand(prk: bytes, label: bytes, info: bytes, length: int) -> bytes:
+    return HKDFExpand(hashes.SHA256(), length, length.to_bytes(2, "big") + b"HPKE-v1" + HPKE_SUITE + label + info).derive(prk)
+
+
+def _hpke_seal_base(pk: bytes, info: bytes, plaintext: bytes) -> tuple[bytes, bytes]:
+    """RFC 9180 SealBase with the suite above and an empty aad -> (enc, ciphertext)."""
+    shared, enc = _xwing_encaps(pk)
+    ctx = b"\0" + _hpke_labeled_extract(b"", b"psk_id_hash", b"") + _hpke_labeled_extract(b"", b"info_hash", info)
+    secret = _hpke_labeled_extract(shared, b"secret", b"")
+    key = _hpke_labeled_expand(secret, b"key", ctx, 32)
+    nonce = _hpke_labeled_expand(secret, b"base_nonce", ctx, 12)
+    return enc, ChaCha20Poly1305(key).encrypt(nonce, plaintext, None)
+
+
+def is_post_quantum(recipient: str) -> bool:
+    return recipient.lower().startswith("age1pq1")
+
+
 def _stanza(recipient: str, file_key: bytes) -> tuple[list[str], bytes]:
     """(stanza type and arguments, wrapped file key) for one recipient."""
     hrp, key = _bech32_decode(recipient)
+    if hrp == "age1pq" and len(key) == MLKEM768_EK + 32:
+        enc, body = _hpke_seal_base(key, b"age-encryption.org/mlkem768x25519", file_key)
+        return ["mlkem768x25519", _b64(enc)], body
     if hrp == "age" and len(key) == 32:
         eph = X25519PrivateKey.generate()
         share = eph.public_key().public_bytes_raw()
@@ -214,6 +265,10 @@ def _stanza(recipient: str, file_key: bytes) -> tuple[list[str], bytes]:
 def age_encrypt(plaintext: bytes, recipients: list[str]) -> bytes:
     if not recipients:
         raise ValueError("no recipient")
+    classic = [r for r in recipients if not is_post_quantum(r)]
+    if classic and len(classic) < len(recipients):  # C2SP age.md: SHOULD NOT mix; we warn rather than refuse
+        print(f"unambient: {len(classic)} of {len(recipients)} age recipients are not post-quantum: through them a future"
+              " quantum computer can decrypt this file, whatever the age1pq ones", file=sys.stderr)
     file_key = os.urandom(16)
     header = "age-encryption.org/v1\n"
     for r in recipients:
