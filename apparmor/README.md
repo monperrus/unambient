@@ -1,7 +1,9 @@
 # The profiles that confine a run
 
 `unambient-agent` confines the processes of a run (systemd `AppArmorProfile=unambient-agent`, or
-`aa-exec -p unambient-agent -- CMD`). It allows everything a developer's session does (files,
+`aa-exec -p unambient-agent -- CMD`). Run by a normal user, `aa-exec` from an unconfined process
+gives the stack `unambient-agent//&unconfined` (Ubuntu converts an unprivileged change of profile
+into stacking), which confines exactly as the profile does; the rules accept both labels. It allows everything a developer's session does (files,
 network, D-Bus, user namespaces for sandboxes such as bubblewrap, debugging the run's own
 processes) and keeps every program the run starts in the same profile (`ix`); a process in it can
 never change profile. Its sensitive rules cover what would reach a secret or start code outside the
@@ -25,15 +27,21 @@ repository stays writable by runs of that repository.
 
 `/etc/apparmor.d/tunables/unambient` sets `$unambient_enforce`:
 
-- `false`, **observe**: each sensitive access is allowed and logged with `apparmor="AUDIT"`;
+- `false`, **observe**: each sensitive access is allowed and logged with `apparmor="AUDIT"` (by the
+  kernel) or `apparmor="ALLOWED"` (by dbus-daemon, for D-Bus);
 - `true`, **enforce**: it is refused (`EACCES`, or D-Bus `AccessDenied`) and logged with
   `apparmor="DENIED"`.
+
+Each write rule has an `a` twin: opening a file with `O_APPEND` asks for `a`, which a `w` rule does
+not cover.
 
 AppArmor's own complain mode is no substitute: it still applies explicit deny rules, and this profile
 allows everything else. Read what runs did with
 
 ```
-journalctl -k --grep 'profile="unambient-agent'
+grep 'unambient-agent' /var/log/audit/audit.log      # kernel lines, when auditd runs (group adm)
+journalctl -k --grep 'unambient-agent'               # kernel lines, without auditd
+journalctl _COMM=dbus-daemon --grep 'unambient-agent' # D-Bus lines
 ```
 
 After a change of mode, reload: `apparmor_parser -r /etc/apparmor.d/unambient-agent`. Local rules go

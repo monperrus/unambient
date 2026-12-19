@@ -9,8 +9,10 @@ profile unambient-agent flags=(attach_disconnected,mediate_deleted) {
   # Tools on the user's PATH: a run cannot plant code in ~/bin (unambient-agent-tools can).
   if $unambient_enforce {
     audit deny @{HOME}/bin/{,**} w,
+    audit deny @{HOME}/bin/{,**} a,
   } else {
     audit @{HOME}/bin/{,**} w,
+    audit @{HOME}/bin/{,**} a,
   }
 
   include if exists <local/unambient-agent>
