@@ -9,7 +9,8 @@ storage "pebbledb" {
 # (SupplementaryGroups=openbao), so unambientd is OpenBao's only client.
 # OpenBao 2.7.x applies socket_mode only when socket_user and socket_group are set too.
 # Break-glass: set disable_unauthed_generate_root_endpoints = false here, restart, then
-# `bao operator generate-root` with the recovery key (/var/lib/unambient/openbao-recovery.age).
+# `bao operator generate-root` with the recovery key: /var/lib/unambient/openbao-recovery.age (age, to
+# the backup recipients) when unambient-bootstrap initialised OpenBao; an adopted OpenBao keeps its own.
 listener "unix" {
   address      = "/run/openbao/openbao.sock"
   socket_mode  = "0660"
