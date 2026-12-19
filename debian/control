@@ -39,7 +39,8 @@ Description: secrets brokered by workload identity instead of ambient uid access
 
 Package: unambient-archive-keyring
 Architecture: all
-Depends: ${misc:Depends}
+# The source is https: apt verifies github.com's certificate against ca-certificates.
+Depends: ${misc:Depends}, ca-certificates
 Recommends: unattended-upgrades
 Multi-Arch: foreign
 Description: apt source and signing key of unambient's repository
