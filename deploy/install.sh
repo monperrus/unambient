@@ -170,6 +170,8 @@ After=openbao.service
 [Service]
 User=unambient
 Group=unambient
+# OpenBao's socket is for group openbao (deploy/adopt-openbao.sh, systemd/openbao.hcl)
+SupplementaryGroups=openbao
 ExecStart=$LIB/unambientd serve
 LoadCredentialEncrypted=unambient.bao-token:$CREDS/unambient.bao-token
 Environment=UNAMBIENT_BACKUP_RECIPIENTS=$ETC/backup-recipients.txt

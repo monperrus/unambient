@@ -173,3 +173,36 @@ def test_config_file(tmp_path: Path) -> None:
     c = bs.load_config(p)
     assert (c.tpm2_pcrs, c.recipients, c.addr) == ("7", Path("/x/r.txt"), "unix:///run/openbao/openbao.sock")
     assert bs.load_config(tmp_path / "absent.toml") == bs.Config()
+
+
+def test_shipped_openbao_config_starts_with_a_socket_closed_to_others(tmp_path: Path) -> None:
+    """systemd/openbao.hcl, its paths moved into tmp and its socket owner made this user, starts OpenBao
+    with a static seal and a 0660 socket."""
+    import grp
+    import pwd
+    shipped = (Path(__file__).resolve().parent.parent / "systemd" / "openbao.hcl").read_text()
+    (tmp_path / "seal").write_bytes(os.urandom(32))
+    for d in ("data", "run", "log"):
+        (tmp_path / d).mkdir()
+    conf = (shipped.replace("/var/lib/openbao", str(tmp_path / "data"))
+            .replace("/run/openbao/openbao.sock", str(tmp_path / "run" / "s.sock"))
+            .replace("file:///run/credentials/openbao.service/openbao.seal", f"file://{tmp_path / 'seal'}")
+            .replace("/var/log/openbao/audit.log", str(tmp_path / "log" / "audit.log"))
+            .replace('socket_user  = "openbao"', f'socket_user  = "{pwd.getpwuid(os.getuid()).pw_name}"')
+            .replace('socket_group = "openbao"', f'socket_group = "{grp.getgrgid(os.getgid()).gr_name}"'))
+    assert 'socket_mode  = "0660"' in conf
+    (tmp_path / "c.hcl").write_text(conf)
+    with (tmp_path / "out.log").open("w") as log:
+        proc = subprocess.Popen(["bao", "server", f"-config={tmp_path / 'c.hcl'}"], stdout=log, stderr=log)
+    try:
+        sock = tmp_path / "run" / "s.sock"
+        for _ in range(100):
+            if sock.exists():
+                break
+            time.sleep(0.1)
+        assert oct(sock.stat().st_mode & 0o777) == "0o660", (tmp_path / "out.log").read_text()[-2000:]
+        st = broker.Bao(f"unix://{sock}", "").call("GET", "sys/seal-status")
+        assert st["type"] == "static" and st["initialized"] is False
+    finally:
+        proc.terminate()
+        proc.wait(10)

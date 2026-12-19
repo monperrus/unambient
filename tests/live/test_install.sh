@@ -53,4 +53,21 @@ check "unambient backup writes an age file without approval" ok \
   sh -c 'd=$(mktemp -d) && timeout 30 unambient backup -o "$d/b.age" && head -c 22 "$d/b.age" | grep -q "^age-encryption.org/v1"; r=$?; rm -rf "$d"; exit $r'
 check "unambient whoami answers" ok sh -c 'unambient whoami | python3 -I -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"uid\"] >= 1000 else 1)"'
 
+
+# OpenBao, as unambient configures it (deploy/adopt-openbao.sh or the bootstrap)
+check "openbao.service is active" ok systemctl is-active --quiet openbao
+check "OpenBao's socket is closed to this user" refused sh -c 'BAO_ADDR=unix:///run/openbao/openbao.sock bao status'
+check "OpenBao's socket is 0660 openbao:openbao" ok sh -c '[ "$(stat -c "%a %U:%G" /run/openbao/openbao.sock)" = "660 openbao:openbao" ]'
+check "OpenBao's data is in /var/lib/openbao and unreadable to this user" ok sh -c '[ -d /var/lib/openbao ] && ! ls /var/lib/openbao'
+check "the audit log is unreadable to this user" ok sh -c '[ -d /var/log/openbao ] && ! ls /var/log/openbao'
+check "unambientd joins group openbao" ok sh -c 'systemctl show -p SupplementaryGroups --value unambientd | grep -qw openbao'
+check "unambientd reaches OpenBao (Get refuses a bad token, not the connection)" ok python3 -I -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect("/run/unambient/trust.sock")
+s.sendall(json.dumps({"method": "org.unambient.Trust.Get", "parameters": {"token": "s.invalid", "items": [{"service": "x", "name": "y"}]}}).encode() + b"\0")
+buf = b""
+while b"\0" not in buf:
+    buf += s.recv(4096)
+sys.exit(0 if json.loads(buf.split(b"\0")[0]).get("error") == "org.unambient.Trust.InvalidToken" else 1)'
+
 [ "$fails" -eq 0 ]

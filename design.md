@@ -25,23 +25,23 @@ Every workload that may use a secret runs as a run: a unit that the kernel ident
 ## Components
 
 - **The runner** (root). `StartRun(repo, argv, fds)` starts a run: a transient system unit for the operator's uid under the `agent` profile, with the caller's terminal passed by file descriptor, as `systemd-run --pty` does. The agent launcher starts agent sessions through it and the job scheduler starts unattended jobs through it, so a scheduled job is a run too and needs no bearer token.
-- **trustd** (system user `secretd`, `trustd.py`). The trusted path and the broker, on the Varlink socket `/run/secretd/trust.sock`.
+- **unambientd** (system user `unambient`). The trusted path and the broker, on the Varlink socket `/run/unambient/trust.sock`.
   - It owns the virtual console tty12, which the display manager never uses (the graphical session takes the first free VT from 7 on; gettys use 1–6). Approvals are typed there.
   - It answers `Get(service, name)` for the run whose approved manifest grants the item, reading OpenBao with its own token. Values travel only into the run's memory, on demand.
   - Its own OpenBao token is a TPM-sealed systemd credential.
 - **OpenBao** (system user `openbao`). The one store of the system.
-  - Unix socket only, open to group `secretd` alone, so trustd is its only client; pebbledb storage readable by `openbao` only.
+  - Unix socket only, open to group `openbao`, which only the broker joins, so the broker is its only client; pebbledb storage readable by `openbao` only.
   - A static seal whose key is a TPM-sealed systemd credential, so it unseals at boot with nobody present, bound to the boot state (PCR 7 and a `systemd-pcrlock` policy).
   - KV v2 for static values, transit for non-exportable keys, the SSH engine as a certificate authority, PKI for TLS client certificates.
   - An audit device, copied to an append-only remote so that root on the host cannot erase it.
   - No live root token: the bootstrap revokes it once the broker holds its own token. Break-glass is `generate-root` with the recovery key, kept age-encrypted to the backup recipients; root on the host opens the endpoint for it (`disable_unauthed_generate_root_endpoints = false` on the listener), which OpenBao keeps closed otherwise.
-- **The TPM.** It seals OpenBao's seal key and trustd's token, and holds non-exportable SSH and GPG keys.
+- **The TPM.** It seals OpenBao's seal key and unambientd's token, and holds non-exportable SSH and GPG keys.
 - **Proxies** (one system user each). An HTTP credential proxy adds a credential to requests and allows only listed routes per item (Stripe reads but no payouts, DNS records of named zones only). IMAP and SMTP go through an ops daemon that holds the mailbox credential.
-- **a Python `keyring` backend** (inside the run, as the operator's uid). Existing scripts keep calling `keyring.get_password(service, name)`; inside a run it asks trustd.
+- **a Python `keyring` backend** (inside the run, as the operator's uid). Existing scripts keep calling `keyring.get_password(service, name)`; inside a run it asks unambientd.
 
 Each component runs as its own user, and the users form trust zones:
 - **Root:** the runner. It creates the run units, which no process of the operator's uid can create, join or alter.
-- **Secrets:** trustd and OpenBao share one confidentiality zone: either one, compromised, exposes every secret, since OpenBao holds the unsealed key and trustd's token can write any repo policy and read any item. They still run as two users, because they fail differently. A compromised trustd reads through OpenBao, so each read lands in the audit log copied off the host and its token can be revoked; a compromised `openbao` user reads the storage and the key without an audit entry. trustd, which parses input from every run, is the exposed one; OpenBao accepts only trustd.
+- **Secrets:** unambientd and OpenBao share one confidentiality zone: either one, compromised, exposes every secret, since OpenBao holds the unsealed key and unambientd's token can write any repo policy and read any item. They still run as two users, because they fail differently. A compromised unambientd reads through OpenBao, so each read lands in the audit log copied off the host and its token can be revoked; a compromised `openbao` user reads the storage and the key without an audit entry. unambientd, which parses input from every run, is the exposed one; OpenBao accepts only unambientd.
 - **Proxies:** each holds only the credentials of the routes it serves.
 - **The operator's uid:** the runs and the `keyring` backend. Nothing in this zone holds a secret at rest.
 
@@ -68,7 +68,7 @@ Each component runs as its own user, and the users form trust zones:
   reason = "free, read-only key, sent to 3 hosts by the survey scripts"
   ```
 
-  A repo whose only use of a secret is one daemon, run by trustd as the item's user:
+  A repo whose only use of a secret is one daemon, run by unambientd as the item's user:
 
   ```toml
   [agent.access."ci-runner/token"]
@@ -80,7 +80,7 @@ Each component runs as its own user, and the users form trust zones:
 
   A repo that grants nothing needs no manifest: its runs get no secret.
 
-- **Store policy.** On approval, trustd writes the repo's OpenBao policy, read-only on each granted item and nothing else. For the first manifest above:
+- **Store policy.** On approval, unambientd writes the repo's OpenBao policy, read-only on each granted item and nothing else. For the first manifest above:
 
   ```hcl
   path "kv/data/agents/api.x.com/bearer" {
@@ -93,12 +93,12 @@ Each component runs as its own user, and the users form trust zones:
 - **Approval.** A manifest version takes effect only after the operator confirms it on tty12. The console shows who asked (pid, command line, terminal, a flag when the caller descends from an agent session), the repo, the diff from the last approved version, the items granted, and a four-word code that the requesting terminal also shows. Nothing typed before the prompt counts. The approval binds the manifest's sha256: a changed file needs a new approval.
 
   ```
-  secretd: trust request
+  unambient: trust request
 
   repo       /home/op/work/survey/.git
   manifest   sha256 3f9a0c1d2e4b5a67…
   requester  pid 41822, terminal pts/3
-             /usr/bin/python3 /usr/local/bin/secrets trust
+             /usr/bin/python3 -I /usr/local/bin/unambient trust
   no agent session among the requester's parents
   secrets granted to agent sessions there (trust 8h, unattended up to 2d):
     api.x.com/bearer (proxy)
@@ -113,7 +113,7 @@ Each component runs as its own user, and the users form trust zones:
   type yes to approve, anything else to refuse:
   ```
 - **Per-operation approval.** Irreversible operations (moving money, signing, decrypting an archive) need a confirmation each time, and the console shows what is being done.
-- **Writing an item.** A value enters through trustd: the console shows who asks, the item, the value's length (never the value), whether it replaces a stored version and which approved manifests grant it, and on `yes` trustd writes it to `kv/agents/<service>/<name>`.
+- **Writing an item.** A value enters through unambientd: the console shows who asks, the item, the value's length (never the value), whether it replaces a stored version and which approved manifests grant it, and on `yes` unambientd writes it to `kv/agents/<service>/<name>`.
 
 ## Workload identity
 
@@ -133,7 +133,7 @@ For each item, the strongest mode that works:
 4. **Exec.** An allowlisted command runs with the credential as another user.
 5. **Value.** The run receives the value, in memory, when no stronger mode works.
 
-Break-glass items (TPM SO and recovery PINs, account passwords behind app passwords) have no grant: trustd releases one only after a confirmation on tty12 by root, logged.
+Break-glass items (TPM SO and recovery PINs, account passwords behind app passwords) have no grant: unambientd releases one only after a confirmation on tty12 by root, logged.
 
 ## Confinement
 
@@ -148,16 +148,16 @@ Minted credentials last minutes to hours. Static secrets are generated and rotat
 
 ## Backup and recovery
 
-- **Backup.** trustd's `Backup` returns every `kv/agents` item as one JSON document, age-encrypted to the recipients in `deploy/backup-recipients.txt` (two YubiKeys and a backup key held in the recovery kit), installed root-owned: a caller cannot name a recipient, so it only ever gets ciphertext. `secrets backup` writes it to the backup drive and to remote hosts. The copies are safe anywhere.
-- **Restore.** `age -d … | secrets restore -` writes the items back through trustd, after a confirmation on tty12. It needs one recipient's identity, not OpenBao's seal key; policies and approvals are rebuilt by reinstalling and approving each repo again.
-- **Restore host.** Each backup names in its backup plan (passwords-master-plan `stores.json`) a host other than the workstation that keeps the restore tools installed: age, OpenBao, trustd and `secrets` at a pinned commit, with their versions recorded. A canary there decrypts a file encrypted to a key that lives only on that host and restores it through trustd into a throwaway OpenBao, with a pseudo-terminal answering the console. It runs when something on the restore path changes, and at a rare fixed interval whose date the audit checks. The drill with real keys involves no YubiKey on the remote host, or makes the local one visible to it by forwarding pcscd's socket.
+- **Backup.** unambientd's `Backup` returns every `kv/agents` item as one JSON document, age-encrypted to the recipients in `/etc/unambient/backup-recipients.txt` (two YubiKeys and a backup key held in the recovery kit), installed root-owned: a caller cannot name a recipient, so it only ever gets ciphertext. `secrets backup` writes it to the backup drive and to remote hosts. The copies are safe anywhere.
+- **Restore.** `age -d … | unambient restore -` writes the items back through unambientd, after a confirmation on tty12. It needs one recipient's identity, not OpenBao's seal key; policies and approvals are rebuilt by reinstalling and approving each repo again.
+- **Restore host.** Each backup names in its backup plan (passwords-master-plan `stores.json`) a host other than the workstation that keeps the restore tools installed: age, OpenBao, unambientd and `secrets` at a pinned commit, with their versions recorded. A canary there decrypts a file encrypted to a key that lives only on that host and restores it through unambientd into a throwaway OpenBao, with a pseudo-terminal answering the console. It runs when something on the restore path changes, and at a rare fixed interval whose date the audit checks. The drill with real keys involves no YubiKey on the remote host, or makes the local one visible to it by forwarding pcscd's socket.
 - **Stolen laptop.** It gives no secret: the seal key unseals only in the measured boot state, and the backup needs a recipient's identity.
 
 ## Trusted input and root
 
 - **Wayland only.** The display manager offers only Wayland sessions, and only root may start an X server. Under Wayland a client sees only its own input, so no process of the uid logs what the operator types into another window, the root password included. X11 apps run through XWayland and see each other only.
 - **Root.** Root reads every secret of the system, so the way to become root is at least as strong as the secrets: `su` in a Wayland terminal, or a root login on a text console, which no code planted in the user's shell startup files can wrap.
-- **Code installed as root** (trustd, OpenBao config, units) comes from a pinned git commit, read with `git show SHA:path`: the working tree is writable by agents.
+- **Code installed as root** (unambientd, OpenBao config, units) comes from a pinned git commit, read with `git show SHA:path`: the working tree is writable by agents.
 
 ## Limits
 
