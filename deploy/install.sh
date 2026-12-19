@@ -17,8 +17,11 @@
 #   bash -c "$(runuser -u OP -- git -C CHECKOUT show SHA:deploy/install.sh)" install \
 #     --checkout CHECKOUT --commit SHA --operator OP \
 #     --recipients-git DIR REV:PATH [--console 12] [--migrate-from-trustd] [--dry-run]
-# Needs: OpenBao on unix:///run/openbao/openbao.sock, its root token as the systemd credential
-# /etc/credstore.encrypted/openbao.root-token (--root-token-cred), python3 with cryptography.
+# Needs: OpenBao on unix:///run/openbao/openbao.sock. A first install needs its root token as the systemd
+# credential (below) to mint the broker's token; later installs need none: unambientd rewrites its own
+# policy at start. When the root token is still there, an install also writes the policy with it.
+# The root token credential: /etc/credstore.encrypted/openbao.root-token (--root-token-cred).
+# Also needs python3 with cryptography.
 set -Eeuo pipefail
 trap 'echo "unambient-install: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -71,7 +74,8 @@ RECIPIENTS=$(runuser -u "$OP" -- git -C "$RDIR" show "$RREF") || die "cannot rea
 grep -q '^age1' <<<"$RECIPIENTS" || die "$RREF lists no age recipient"
 python3 -I -c 'import cryptography' 2>/dev/null || die "python3-cryptography is not installed"
 systemctl is-active --quiet openbao || die "openbao is not running"
-[ -e "$ROOTCRED" ] || die "no $ROOTCRED (OpenBao's root token as a systemd credential)"
+[ -e "$CREDS/unambient.bao-token" ] || [ -e "$ROOTCRED" ] ||
+  die "no $CREDS/unambient.bao-token and no $ROOTCRED: a first install needs OpenBao's root token as a systemd credential"
 if loginctl list-sessions --no-legend | awk '{print $1}' | while read -r s; do loginctl show-session "$s" -p VTNr --value; done | grep -qx "$CONSOLE"; then
   die "a login session runs on VT $CONSOLE: pick another --console"
 fi
@@ -119,10 +123,12 @@ echo "+ write $ETC/backup-recipients.txt (root, 0644) from $RDIR $RREF"
 
 echo "== the broker's OpenBao token (policy unambientd, role agent-trust)"
 if [ "$DRY" = 1 ]; then
-  echo "+ unambientd policy, then unambientd bootstrap | systemd-creds encrypt --name=unambient.bao-token (only if absent)"
+  echo "+ unambientd policy with the root token if it exists; unambientd bootstrap | systemd-creds encrypt --name=unambient.bao-token if the broker has no token"
 else
-  BAO_TOKEN=$(systemd-creds decrypt "$ROOTCRED" -) BAO_ADDR=$BAO_ADDR "$LIB/unambientd" policy
-  echo "wrote policy unambientd and role agent-trust"
+  if [ -e "$ROOTCRED" ]; then
+    BAO_TOKEN=$(systemd-creds decrypt "$ROOTCRED" -) BAO_ADDR=$BAO_ADDR "$LIB/unambientd" policy
+    echo "wrote policy unambientd and role agent-trust"
+  fi
   if [ -e "$CREDS/unambient.bao-token" ]; then
     echo "$CREDS/unambient.bao-token exists"
   else
