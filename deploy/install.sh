@@ -24,7 +24,13 @@ trap 'echo "unambient-install: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 CHECKOUT="" COMMIT="" OP="" RDIR="" RREF="" CONSOLE=12 MIGRATE=0 DRY=0
 ROOTCRED=/etc/credstore.encrypted/openbao.root-token
+die() { echo "unambient-install: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
+  case $1 in
+    --recipients-git) [ $# -ge 3 ] || die "--recipients-git takes DIR REV:PATH (a command broken across lines loses its values)" ;;
+    --checkout | --commit | --operator | --console | --root-token-cred)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "$1 takes a value (a command broken across lines loses its values)" ;;
+  esac
   case $1 in
     --checkout) CHECKOUT=${2:-}; shift 2 ;;
     --commit) COMMIT=${2:-}; shift 2 ;;
@@ -38,7 +44,6 @@ while [ $# -gt 0 ]; do
     *) echo "unambient-install: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-die() { echo "unambient-install: $*" >&2; exit 1; }
 act() {
   echo "+ $*"
   [ "$DRY" = 1 ] || "$@"
