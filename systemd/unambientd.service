@@ -5,6 +5,8 @@ Description=unambientd: approve repo manifests on tty12 and broker their secrets
 # The bootstrap runs once, before the first start (it is a no-op once the broker has its token).
 Wants=openbao.service unambient-bootstrap.service
 After=openbao.service unambient-bootstrap.service
+# Without its token (the bootstrap refused: no backup recipients yet) it is skipped, not restarted in a loop.
+ConditionPathExists=/etc/credstore.encrypted/unambient.bao-token
 
 [Service]
 User=unambient

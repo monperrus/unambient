@@ -19,6 +19,8 @@ self:
 
     with subtest("without recipients the bootstrap refuses and nothing is initialised"):
         machine.fail("systemctl is-active unambientd")
+        machine.succeed("systemctl show -p ConditionResult --value unambientd | grep -qx no")  # skipped, not failing
+        machine.fail("systemctl is-failed unambientd")
         machine.succeed("test -e /etc/credstore.encrypted/openbao.seal")  # the seal key needs no recipients
         machine.fail("test -e /etc/credstore.encrypted/unambient.bao-token")
 
