@@ -18,7 +18,9 @@
   allow dbus,
   allow ptrace (read),
   # An unprivileged aa-exec from unconfined becomes the stack unambient-agent//&unconfined.
-  allow ptrace (trace) peer=unambient-agent{,-tools}{,//\&unconfined},
+  allow ptrace (trace, tracedby) peer=unambient-agent{,-tools}{,//\&unconfined},
+  # Anyone may read a run's processes (ps, /proc); only the run itself may trace them.
+  allow ptrace (readby),
 
   if $unambient_enforce {
     # Secret stores: the Secret Service (oo7, gnome-keyring, KeePassXC), its portal, KWallet.
