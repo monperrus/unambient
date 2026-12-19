@@ -32,13 +32,18 @@ while b"\0" not in buf:
 sys.exit(0 if json.loads(buf.split(b"\0")[0])["parameters"]["product"] == "unambientd" else 1)'
 }
 
-L=/usr/local/lib/unambient
+# The code unambientd runs: deploy/install.sh puts it in /usr/local/lib/unambient, the package in python3's dist-packages.
+exe=$(systemctl show -p ExecStart --value unambientd | sed -n 's/^.*path=\([^ ;]*\).*$/\1/p')
+case $exe in
+  /usr/local/lib/unambient/*) code=/usr/local/lib/unambient/unambient ;;
+  *) code=$(python3 -I -c 'import os, unambient; print(os.path.dirname(unambient.__file__))' 2>/dev/null || echo /nonexistent) ;;
+esac
 check "unambientd.service is active" ok systemctl is-active --quiet unambientd
 check "unambientd.service starts at boot" ok systemctl is-enabled --quiet unambientd
 check "unambientd answers Varlink GetInfo on its socket" ok getinfo
 check "unambientd runs as unambient, not root" ok sh -c '[ "$(systemctl show -p User --value unambientd)" = unambient ]'
-check "the code is root-owned and not writable by this user" ok \
-  sh -c "[ \"\$(stat -c %U $L/unambient/_broker.py)\" = root ] && [ ! -w $L/unambient/_broker.py ] && [ ! -w $L/unambientd ] && [ ! -w /usr/local/bin/unambient ] && [ ! -w $L/unambient ]"
+check "the code ($exe, $code) is root-owned and not writable by this user" ok \
+  sh -c '[ -x "$1" ] && [ -f "$2/_broker.py" ] && [ -z "$(find "$1" "$2" "$(command -v unambient)" \( ! -user root -o -writable \) -print)" ]' _ "$exe" "$code"
 check "the state exists and is unreadable to this user" ok sh -c '[ -d /var/lib/unambient ] && ! ls /var/lib/unambient'
 check "the sealed token is unreadable to this user" ok sh -c '! cat /etc/credstore.encrypted/unambient.bao-token'
 check "the backup recipients are root-owned and list an age recipient" ok \
@@ -48,7 +53,7 @@ check "this user cannot read the console tty$console" refused sh -c "timeout 1 c
 check "no login session runs on the console's VT $console" ok \
   sh -c "! loginctl list-sessions --no-legend | awk '{print \$1}' | while read -r s; do loginctl show-session \"\$s\" -p VTNr --value; done | grep -qx $console"
 check "no prototype trustd is left" ok sh -c '! systemctl is-active --quiet trustd && [ ! -e /run/secretd/trust.sock ]'
-check "secrets still runs the CLI" ok sh -c '[ "$(readlink /usr/local/bin/secrets)" = unambient ]'
+check "secrets still runs the CLI" ok sh -c '[ "$(readlink -f /usr/local/bin/secrets)" = "$(readlink -f "$(command -v unambient)")" ]'
 check "unambient backup writes an age file without approval" ok \
   sh -c 'd=$(mktemp -d) && timeout 30 unambient backup -o "$d/b.age" && head -c 22 "$d/b.age" | grep -q "^age-encryption.org/v1"; r=$?; rm -rf "$d"; exit $r'
 check "unambient whoami answers" ok sh -c 'unambient whoami | python3 -I -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"uid\"] >= 1000 else 1)"'

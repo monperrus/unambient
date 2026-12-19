@@ -21,7 +21,7 @@ Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, and age
 
 ### Debian or Ubuntu package
 
-CI builds `unambient_<version>_all.deb` on Ubuntu 26.04 (artifact `unambient-deb`; `ci/build-deb.sh` builds it locally in a container). It depends on upstream's `openbao` .deb. As root:
+Every commit on main whose CI passes is a GitHub release carrying `unambient_<version>_all.deb` (built on Ubuntu 26.04) and its `SHA256SUMS`; `ci/build-deb.sh` builds it locally in a container. It depends on upstream's `openbao` .deb. As root:
 
 ```
 apt install ./openbao_2.7.4_linux_amd64.deb ./unambient_0.1.0_all.deb
@@ -48,6 +48,8 @@ The first start creates OpenBao's seal key sealed to the TPM (`unambient-seal-ke
 ```
 
 The module runs nixpkgs' OpenBao with the same configuration and units as the Debian package. `nix flake check` builds the package with its tests and runs a NixOS VM test with a software TPM: first boot, bootstrap, reboot, socket closure, backup. The VM test is `nix/test.nix`.
+
+A host set up by the scripts below moves to the package with `deploy/migrate-to-deb.sh --deb PATH --sha256 HEX`, which keeps its OpenBao configuration, data, seal key and broker token.
 
 ### From a pinned commit, on a host whose OpenBao predates unambient
 

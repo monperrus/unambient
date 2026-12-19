@@ -55,17 +55,27 @@ jobs:
       - name: build the .deb and run lintian (Ubuntu 26.04)
         run: |
           mkdir -p dist
-          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" ubuntu:26.04 bash /src/ci/build-deb.sh
+          base=$(dpkg-parsechangelog -l debian/changelog -S Version)
+          when=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M%S)
+          version="${base}+git${when}.${GITHUB_SHA::7}"
+          echo "$version" > dist/VERSION
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" -e DEB_VERSION="$version" -e DEB_COMMIT="$GITHUB_SHA" \
+            ubuntu:26.04 bash /src/ci/build-deb.sh
       - name: install it next to OpenBao's .deb and check it
         run: |
           curl -sSfL --proto '=https' -o dist/openbao.deb \
             "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/openbao_${OPENBAO_VERSION}_linux_amd64.deb"
           echo "$OPENBAO_DEB_SHA256  dist/openbao.deb" | sha256sum -c -
           docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out:ro" -e OPENBAO_DEB=/out/openbao.deb ubuntu:26.04 bash /src/ci/test-deb.sh
+      - name: install it over a host set up by deploy/install.sh, as deploy/migrate-to-deb.sh does
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out:ro" -e OPENBAO_DEB=/out/openbao.deb ubuntu:26.04 bash /src/ci/test-deb-over-install.sh
       - uses: actions/upload-artifact@v4
         with:
           name: unambient-deb
-          path: dist/unambient_*_all.deb
+          path: |
+            dist/unambient_*_all.deb
+            dist/VERSION
 
   nix:
     runs-on: ubuntu-24.04
@@ -82,3 +92,26 @@ jobs:
             system-features = nixos-test benchmark big-parallel kvm
       - name: nix flake check (package with its tests, NixOS VM test with a software TPM)
         run: nix flake check -L
+
+  # Every commit on main whose jobs all pass becomes a GitHub release carrying its .deb.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, deb, nix]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unambient-deb
+          path: dist
+      - name: release v<version> with the .deb and its sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat dist/VERSION)
+          cd dist
+          sha256sum unambient_*_all.deb > SHA256SUMS
+          gh release create "v${version}" unambient_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "unambient ${version}" \
+            --notes "Built and tested by CI from ${GITHUB_SHA}: \`apt install ./openbao_2.7.4_linux_amd64.deb ./$(ls unambient_*_all.deb)\`; see README.md."
