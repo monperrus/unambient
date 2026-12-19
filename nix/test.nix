@@ -29,6 +29,8 @@ self:
         machine.succeed("install -d /etc/unambient && age-keygen -y /root/backup.key > /etc/unambient/backup-recipients.txt")
         machine.succeed("systemctl restart unambient-bootstrap unambientd")
         machine.wait_for_unit("unambientd.service")
+        # active (Type=simple) comes before the socket is bound
+        machine.wait_for_file("/run/unambient/trust.sock")
         machine.succeed("test -e /etc/credstore.encrypted/unambient.bao-token")
         machine.succeed("test -s /var/lib/unambient/openbao-recovery.age")
         machine.succeed("age -d -i /root/backup.key /var/lib/unambient/openbao-recovery.age | grep -q .")
@@ -43,6 +45,8 @@ self:
         machine.shutdown()
         machine.start()
         machine.wait_for_unit("unambientd.service")
+        # active (Type=simple) comes before the socket is bound
+        machine.wait_for_file("/run/unambient/trust.sock")
         machine.succeed("BAO_ADDR=unix:///run/openbao/openbao.sock HOME=/tmp bao status -format=json | jq -e '.sealed == false'")
 
     with subtest("an operator's backup decrypts with a recipient's identity"):
