@@ -34,7 +34,7 @@ Every workload that may use a secret runs as a run: a unit that the kernel ident
   - A static seal whose key is a TPM-sealed systemd credential, so it unseals at boot with nobody present, bound to the boot state (PCR 7 and a `systemd-pcrlock` policy).
   - KV v2 for static values, transit for non-exportable keys, the SSH engine as a certificate authority, PKI for TLS client certificates.
   - An audit device, copied to an append-only remote so that root on the host cannot erase it.
-  - No live root token: break-glass is `generate-root` with offline shares.
+  - No live root token: the bootstrap revokes it once the broker holds its own token. Break-glass is `generate-root` with the recovery key, kept age-encrypted to the backup recipients; root on the host opens the endpoint for it (`disable_unauthed_generate_root_endpoints = false` on the listener), which OpenBao keeps closed otherwise.
 - **The TPM.** It seals OpenBao's seal key and trustd's token, and holds non-exportable SSH and GPG keys.
 - **Proxies** (one system user each). An HTTP credential proxy adds a credential to requests and allows only listed routes per item (Stripe reads but no payouts, DNS records of named zones only). IMAP and SMTP go through an ops daemon that holds the mailbox credential.
 - **a Python `keyring` backend** (inside the run, as the operator's uid). Existing scripts keep calling `keyring.get_password(service, name)`; inside a run it asks trustd.

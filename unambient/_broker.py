@@ -675,7 +675,15 @@ path "kv/data/agents/*" {
 path "kv/metadata/agents/*" {
   capabilities = ["read", "list"]
 }
+path "sys/policies/acl/unambientd" {
+  capabilities = ["read", "update"]
+}
+path "auth/token/roles/agent-trust" {
+  capabilities = ["read", "update"]
+}
 """
+# The broker rewrites its own policy and role at start, so an upgrade needs no root token. That adds
+# no power: it can already write any repo-* policy and mint a token for it.
 
 
 def write_policy(root: Bao) -> None:
@@ -706,6 +714,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(bootstrap(Bao(addr, os.environ["BAO_TOKEN"])))
         return 0
     token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "unambient.bao-token").read_text().strip()
+    try:
+        write_policy(Bao(addr, token))
+    except RuntimeError as e:  # a policy from before the broker could rewrite it: the next install does
+        print(f"unambientd: could not update its own policy: {e}", file=sys.stderr)
     if args.console:
         fin: TextIO = open(args.console, encoding="utf-8")  # noqa: SIM115 - lives as long as the daemon
         fout: TextIO = open(args.console, "w", encoding="utf-8")  # noqa: SIM115

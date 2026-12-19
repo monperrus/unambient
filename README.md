@@ -12,8 +12,9 @@ Secrets for a Linux workstation where AI coding agents, package installers and s
   - `Import`, `Backup`, `Restore`: write an item after console approval, export every item age-encrypted to fixed recipients (X25519 and `age-plugin-yubikey` P-256, implemented without the age binary), write back a decrypted backup after one approval.
   - `WhoAmI`: the caller's workload identity read from the kernel: uid (`SO_PEERCRED`), AppArmor label (`SO_PEERSEC`), run unit (`SO_PEERPIDFD` and the cgroup of a root-owned `run-*.service`).
 - `unambient`, the operator's CLI: `trust`, `import`, `backup`, `restore`, `whoami`.
+- `unambient-bootstrap` (root, run once by systemd units in `systemd/`): `seal-key` seals OpenBao's static seal key to the TPM before OpenBao starts; `init` initialises OpenBao, enables KV v2, mints and seals the broker's token, writes the recovery key age-encrypted and revokes the root token. Settings: `/etc/unambient/unambient.toml` (`unambient.toml.example`).
 
-Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, packaging. Until `Get` exists, `Trust` returns a token that the CLI stores in the caller's session keyring, which `design.md` replaces.
+Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, the Debian package and the NixOS module (which will install `systemd/`). Until `Get` exists, `Trust` returns a token that the CLI stores in the caller's session keyring, which `design.md` replaces.
 
 ## Install (until the Debian package and the NixOS module exist)
 

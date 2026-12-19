@@ -1,0 +1,16 @@
+# Initialises OpenBao and hands it to unambientd, once (unambient-bootstrap init): KV v2, the
+# broker's policy and sealed token, the recovery key age-encrypted, the root token revoked.
+[Unit]
+Description=unambient: initialise OpenBao for unambientd
+ConditionPathExists=!/etc/credstore.encrypted/unambient.bao-token
+Requires=openbao.service
+After=openbao.service
+Before=unambientd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/unambient-bootstrap init
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=unambientd.service

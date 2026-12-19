@@ -1,0 +1,13 @@
+# /etc/unambient/unambient.toml: every key is optional; these are the defaults.
+[openbao]
+addr = "unix:///run/openbao/openbao.sock"
+
+[seal]
+tpm2_pcrs = ""                      # systemd-creds --tpm2-pcrs; "" binds to no boot state
+credstore = "/etc/credstore.encrypted"
+
+[backup]
+recipients = "/etc/unambient/backup-recipients.txt"
+
+[state]
+dir = "/var/lib/unambient"

@@ -1,0 +1,16 @@
+# Creates OpenBao's static seal key, sealed to the TPM, once (unambient-bootstrap seal-key).
+[Unit]
+Description=unambient: OpenBao's seal key, sealed to the TPM
+ConditionPathExists=!/etc/credstore.encrypted/openbao.seal
+Before=openbao.service
+DefaultDependencies=no
+After=local-fs.target tpm2.target
+Wants=tpm2.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/unambient-bootstrap seal-key
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=openbao.service
