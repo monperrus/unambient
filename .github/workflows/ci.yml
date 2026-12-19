@@ -129,6 +129,8 @@ jobs:
           gpg --batch --list-secret-keys --with-colons | grep -q "^fpr:::::::::743D96817E26754CA32060F2CF5E8F201F054E95:" ||
             { echo "APT_SIGNING_KEY is not the key in debian/unambient-archive-keyring.pgp" >&2; exit 1; }
           version=$(cat dist/VERSION)
+          bash ci/fetch-openbao.sh dist "$OPENBAO_VERSION"
+          echo "$OPENBAO_DEB_SHA256  dist/openbao_${OPENBAO_VERSION}_linux_amd64.deb" | sha256sum -c -
           bash ci/apt-index.sh dist "v${version}"
       - name: release v<version> with the .debs, SHA256SUMS and the apt index
         env:
@@ -136,13 +138,10 @@ jobs:
         run: |
           version=$(cat dist/VERSION)
           cd dist
-          sha256sum unambient*_all.deb > SHA256SUMS
-          gh release create "v${version}" unambient*_all.deb SHA256SUMS Packages Packages.gz Release Release.gpg InRelease \
+          sha256sum unambient*_all.deb openbao_*.deb > SHA256SUMS
+          gh release create "v${version}" unambient*_all.deb openbao_*.deb SHA256SUMS Packages Packages.gz Release Release.gpg InRelease \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "unambient ${version}" \
             --notes "Built and tested by CI from ${GITHUB_SHA}. apt source: install unambient-archive-keyring (apt/README.md)."
-      - name: apt installs this version from the live repository
+      - name: apt installs this version, and OpenBao, from the live repository
         run: |
-          curl -sSfL --proto '=https' -o dist/openbao.deb \
-            "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/openbao_${OPENBAO_VERSION}_linux_amd64.deb"
-          echo "$OPENBAO_DEB_SHA256  dist/openbao.deb" | sha256sum -c -
           docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out:ro" ubuntu:26.04 bash /src/ci/test-apt-repo.sh "$(cat dist/VERSION)"

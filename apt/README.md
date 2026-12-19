@@ -2,7 +2,9 @@
 
 `apt update` and `apt upgrade` (and unattended-upgrades) install new versions of unambient from
 GitHub releases, with no server, no GitHub Pages site and no third-party host. The repository is a
-Debian *flat repository* whose files are assets of the latest GitHub release.
+Debian *flat repository* whose files are assets of the latest GitHub release. It carries unambient,
+`unambient-archive-keyring` and upstream's OpenBao .debs (amd64, arm64), so OpenBao is upgraded the
+same way.
 
 ## Use it
 
@@ -50,6 +52,12 @@ https://github.com/monperrus/unambient/releases/latest/download/
    to. The `release` job runs only after the test, deb and nix jobs pass, checks that the secret is
    the key shipped in `debian/unambient-archive-keyring.pgp`, signs, publishes with `--latest`, then
    installs this version from the live URL in a fresh Ubuntu 26.04 container (`ci/test-apt-repo.sh`).
+5. **OpenBao's .debs are upstream's, unmodified.** `ci/fetch-openbao.sh` downloads them from
+   OpenBao's GitHub release with its `checksums.txt`, checks the checksums file's signature by
+   OpenBao's release key (`ci/openbao-gpg-pub-20240618.asc`, primary fingerprint
+   `66D1 5FDD 8728 7219 C8E1  5478 D200 CD70 2853 E6D0`, the key published on openbao.org), then the
+   .debs' sha256 against it. The repository's signature vouches for that check; the OpenBao version
+   is `OPENBAO_VERSION` in `.github/workflows/ci.yml`, bumped by a commit.
 
 ## Limits
 
