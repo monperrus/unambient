@@ -15,7 +15,7 @@ Secrets for a Linux workstation where AI coding agents, package installers and s
 - `unambient`, the operator's CLI: `trust`, `import`, `backup`, `restore`, `whoami`.
 - `unambient-bootstrap` (root, run once by systemd units in `systemd/`): `seal-key` seals OpenBao's static seal key to the TPM before OpenBao starts; `init` initialises OpenBao, enables KV v2, mints and seals the broker's token, writes the recovery key age-encrypted and revokes the root token. Settings: `/etc/unambient/unambient.toml` (`unambient.toml.example`).
 
-Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend and the NixOS module. Until runs exist, `Trust` returns a token that the CLI stores in the caller's session keyring, and `Get` takes that token; `design.md` replaces it with the run's kernel identity.
+Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, and age's post-quantum recipients (`age1pq1…`, the default of `age-keygen` since age 1.4): the built-in age encryption supports X25519 and `age-plugin-yubikey` P-256 recipients only. Until runs exist, `Trust` returns a token that the CLI stores in the caller's session keyring, and `Get` takes that token; `design.md` replaces it with the run's kernel identity.
 
 ## Install
 
@@ -30,6 +30,24 @@ systemctl restart openbao && systemctl start unambientd
 ```
 
 The first start creates OpenBao's seal key sealed to the TPM (`unambient-seal-key.service`), initialises OpenBao and hands it to unambientd with no root token left (`unambient-bootstrap.service`). OpenBao then runs with `/etc/unambient/openbao.hcl` (data in `/var/lib/openbao`, socket 0660 for group `openbao`, which only unambientd joins) through the drop-in `/usr/lib/systemd/system/openbao.service.d/unambient.conf`.
+
+### NixOS
+
+```nix
+{
+  inputs.unambient.url = "github:monperrus/unambient";
+  outputs = { nixpkgs, unambient, ... }: {
+    nixosConfigurations.HOST = nixpkgs.lib.nixosSystem {
+      modules = [
+        unambient.nixosModules.default
+        { services.unambient = { enable = true; backupRecipients = [ "age1..." ]; }; }
+      ];
+    };
+  };
+}
+```
+
+The module runs nixpkgs' OpenBao with the same configuration and units as the Debian package. `nix flake check` builds the package with its tests and runs a NixOS VM test with a software TPM: first boot, bootstrap, reboot, socket closure, backup. The VM test is `nix/test.nix`.
 
 ### From a pinned commit, on a host whose OpenBao predates unambient
 

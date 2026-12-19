@@ -688,12 +688,16 @@ def handle(conn: socket.socket, td: Broker) -> None:
 
 
 def serve(td: Broker, sock_path: str, renew_every: float = 3600) -> None:
-    if os.path.exists(sock_path):
-        os.unlink(sock_path)
+    # Bound and listening under a temporary name, then renamed: a client never finds a socket that
+    # refuses connections.
+    tmp = f"{sock_path}.{os.getpid()}"
+    if os.path.exists(tmp):
+        os.unlink(tmp)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path)
-    os.chmod(sock_path, 0o666)  # anyone may ask; only the console approves
+    srv.bind(tmp)
+    os.chmod(tmp, 0o666)  # anyone may ask; only the console approves
     srv.listen(8)
+    os.replace(tmp, sock_path)
 
     def renew() -> None:
         while True:

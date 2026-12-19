@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _agekeys import classic_keygen
 
 from unambient import _broker as broker
 from unambient import _cli as cli
@@ -198,6 +199,7 @@ def _repo(tmp_path: Path) -> Path:
 def _client(rig: Rig, repo: Path, monkeypatch: pytest.MonkeyPatch, while_waiting: Any) -> tuple[int, list[Any]]:
     stored: list[Any] = []
     monkeypatch.setattr(cli, "SOCK", rig.sock)
+    monkeypatch.setattr(cli, "session_rdescribe", lambda: "keyring;1000;1000;3f1b0000;_ses")
     monkeypatch.setattr(cli, "session_keyring_is_named", lambda rd: False)
     monkeypatch.setattr(cli, "store", lambda desc, tok: stored.append((desc, tok)) or "123")
     monkeypatch.setattr(cli, "announce", lambda code: None)
@@ -300,9 +302,7 @@ needs_age = pytest.mark.skipif(shutil.which("age") is None or shutil.which("age-
 
 def _identity(tmp_path: Path, name: str = "id.txt") -> tuple[Path, str]:
     ident = tmp_path / name
-    subprocess.run(["age-keygen", "-o", str(ident)], check=True, capture_output=True)
-    return ident, subprocess.run(["age-keygen", "-y", str(ident)], check=True, capture_output=True,
-                                 text=True).stdout.strip()
+    return ident, classic_keygen(ident)
 
 
 @needs_age

@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from _agekeys import classic_keygen
 
 from unambient import _bootstrap as bs
 from unambient import _broker as broker
@@ -41,8 +42,7 @@ class FakeStore:
 def host(tmp_path: Path) -> Iterator[tuple[bs.Config, FakeStore, Path, subprocess.Popen[bytes]]]:
     """A config, a seal key made by seal_key, and an OpenBao using it, uninitialised."""
     ident = tmp_path / "id.txt"
-    subprocess.run(["age-keygen", "-o", str(ident)], check=True, capture_output=True)
-    rcpt = subprocess.run(["age-keygen", "-y", str(ident)], check=True, capture_output=True, text=True).stdout.strip()
+    rcpt = classic_keygen(ident)
     (tmp_path / "recipients.txt").write_text(f"# test\n{rcpt}\n")
     addr = f"127.0.0.1:{_free_port()}"
     cfg = bs.Config(addr=f"http://{addr}", credstore=tmp_path / "creds",

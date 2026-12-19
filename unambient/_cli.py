@@ -63,6 +63,11 @@ def repo_paths(repo: Path) -> tuple[str, Path]:
     return str((top / common).resolve() if not common.is_absolute() else common.resolve()), top / "secretspec.toml"
 
 
+def session_rdescribe() -> str:
+    """keyctl rdescribe @s: the session keyring's type;uid;gid;perm;description."""
+    return subprocess.run(["keyctl", "rdescribe", "@s"], check=True, capture_output=True, text=True).stdout
+
+
 def session_keyring_is_named(rdescribe: str) -> bool:
     """keyctl rdescribe @s -> True when the user may link it (a named session keyring)."""
     perm = int(rdescribe.split(";")[3], 16)
@@ -119,8 +124,7 @@ def trust(repo: Path) -> int:
     if not manifest_path.exists():
         print(f"unambient: no {manifest_path}", file=sys.stderr)
         return 1
-    rd = subprocess.run(["keyctl", "rdescribe", "@s"], check=True, capture_output=True, text=True).stdout
-    if session_keyring_is_named(rd):
+    if session_keyring_is_named(session_rdescribe()):
         print("unambient: this session keyring is a named one, which any process of your uid can link;"
               " run from a login terminal (anonymous _ses)", file=sys.stderr)
         return 1

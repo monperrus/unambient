@@ -20,6 +20,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _agekeys import classic_keygen
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -67,9 +68,7 @@ def bech32_encode(hrp: str, data: bytes) -> str:
 
 def keygen(tmp: Path, name: str) -> tuple[Path, str]:
     ident = tmp / name
-    subprocess.run(["age-keygen", "-o", str(ident)], check=True, capture_output=True)
-    pub = subprocess.run(["age-keygen", "-y", str(ident)], check=True, capture_output=True, text=True)
-    return ident, pub.stdout.strip()
+    return ident, classic_keygen(ident)
 
 
 def age_decrypt(ct: bytes, ident: Path) -> subprocess.CompletedProcess[bytes]:
