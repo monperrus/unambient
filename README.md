@@ -15,9 +15,23 @@ Secrets for a Linux workstation where AI coding agents, package installers and s
 - `unambient`, the operator's CLI: `trust`, `import`, `backup`, `restore`, `whoami`.
 - `unambient-bootstrap` (root, run once by systemd units in `systemd/`): `seal-key` seals OpenBao's static seal key to the TPM before OpenBao starts; `init` initialises OpenBao, enables KV v2, mints and seals the broker's token, writes the recovery key age-encrypted and revokes the root token. Settings: `/etc/unambient/unambient.toml` (`unambient.toml.example`).
 
-Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend, the Debian package and the NixOS module (which will install `systemd/`). Until runs exist, `Trust` returns a token that the CLI stores in the caller's session keyring, and `Get` takes that token; `design.md` replaces it with the run's kernel identity.
+Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend and the NixOS module. Until runs exist, `Trust` returns a token that the CLI stores in the caller's session keyring, and `Get` takes that token; `design.md` replaces it with the run's kernel identity.
 
-## Install (until the Debian package and the NixOS module exist)
+## Install
+
+### Debian or Ubuntu package
+
+CI builds `unambient_<version>_all.deb` on Ubuntu 26.04 (artifact `unambient-deb`; `ci/build-deb.sh` builds it locally in a container). It depends on upstream's `openbao` .deb. As root:
+
+```
+apt install ./openbao_2.7.4_linux_amd64.deb ./unambient_0.1.0_all.deb
+cp RECIPIENTS /etc/unambient/backup-recipients.txt   # age recipients of the backups and the recovery key
+systemctl restart openbao && systemctl start unambientd
+```
+
+The first start creates OpenBao's seal key sealed to the TPM (`unambient-seal-key.service`), initialises OpenBao and hands it to unambientd with no root token left (`unambient-bootstrap.service`). OpenBao then runs with `/etc/unambient/openbao.hcl` (data in `/var/lib/openbao`, socket 0660 for group `openbao`, which only unambientd joins) through the drop-in `/usr/lib/systemd/system/openbao.service.d/unambient.conf`.
+
+### From a pinned commit, on a host whose OpenBao predates unambient
 
 As root, on a host running OpenBao whose root token is the systemd credential `/etc/credstore.encrypted/openbao.root-token`, from a pinned commit read as the checkout's owner:
 

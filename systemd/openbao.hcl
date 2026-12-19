@@ -1,4 +1,4 @@
-# OpenBao configuration for unambient (install as /etc/unambient/openbao.hcl).
+# OpenBao configuration for unambient, at /etc/unambient/openbao.hcl.
 ui = false
 
 storage "pebbledb" {

@@ -11,6 +11,3 @@ Wants=tpm2.target
 Type=oneshot
 ExecStart=/usr/bin/unambient-bootstrap seal-key
 RemainAfterExit=yes
-
-[Install]
-RequiredBy=openbao.service

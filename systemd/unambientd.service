@@ -1,0 +1,38 @@
+# unambientd: the trusted path (console tty12) and the broker of OpenBao items.
+# Another console: a drop-in with TTYPath=/dev/ttyN.
+[Unit]
+Description=unambientd: approve repo manifests on tty12 and broker their secrets
+# The bootstrap runs once, before the first start (it is a no-op once the broker has its token).
+Wants=openbao.service unambient-bootstrap.service
+After=openbao.service unambient-bootstrap.service
+
+[Service]
+User=unambient
+Group=unambient
+# OpenBao's socket is for group openbao (systemd/openbao.hcl)
+SupplementaryGroups=openbao
+ExecStart=/usr/bin/unambientd serve
+LoadCredentialEncrypted=unambient.bao-token:/etc/credstore.encrypted/unambient.bao-token
+Environment=UNAMBIENT_BACKUP_RECIPIENTS=/etc/unambient/backup-recipients.txt
+RuntimeDirectory=unambient
+RuntimeDirectoryMode=0755
+StateDirectory=unambient
+StateDirectoryMode=0700
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty12
+TTYReset=yes
+TTYVHangup=yes
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

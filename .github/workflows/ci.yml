@@ -41,6 +41,28 @@ jobs:
           .venv/bin/python -m pytest -q --no-cov -rs | tee "$RUNNER_TEMP/pytest.txt"
           ! grep -q "SKIPPED" "$RUNNER_TEMP/pytest.txt"
       - name: shellcheck
-        run: shellcheck -S warning deploy/*.sh tests/live/*.sh
+        run: shellcheck -S warning deploy/*.sh tests/live/*.sh ci/*.sh
       - name: wheel
         run: uv build
+
+  deb:
+    runs-on: ubuntu-24.04
+    env:
+      OPENBAO_VERSION: "2.7.4"
+      OPENBAO_DEB_SHA256: "7798f67147dbde874f3169ded29fa1fb9978034a5eda2f03c190e2f8e4361816"
+    steps:
+      - uses: actions/checkout@v4
+      - name: build the .deb and run lintian (Ubuntu 26.04)
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" ubuntu:26.04 bash /src/ci/build-deb.sh
+      - name: install it next to OpenBao's .deb and check it
+        run: |
+          curl -sSfL --proto '=https' -o dist/openbao.deb \
+            "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/openbao_${OPENBAO_VERSION}_linux_amd64.deb"
+          echo "$OPENBAO_DEB_SHA256  dist/openbao.deb" | sha256sum -c -
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out:ro" -e OPENBAO_DEB=/out/openbao.deb ubuntu:26.04 bash /src/ci/test-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unambient-deb
+          path: dist/unambient_*_all.deb

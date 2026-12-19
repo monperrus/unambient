@@ -749,7 +749,7 @@ def bootstrap(root: Bao) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="unambientd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["serve", "policy", "bootstrap"])
     ap.add_argument("--console", help="serve: a terminal device instead of stdin/stdout")
     args = ap.parse_args(argv)

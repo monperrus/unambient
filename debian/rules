@@ -1,0 +1,32 @@
+#!/usr/bin/make -f
+export PYBUILD_NAME=unambient
+include /usr/share/dpkg/pkg-info.mk
+
+%:
+	dh $@ --with python3 --buildsystem=pybuild
+
+# The tests need a live OpenBao server; CI runs them before building the package.
+override_dh_auto_test:
+
+# Man pages from each installed command's --help.
+B = debian/unambient/usr/bin
+H = PYTHONPATH=$(CURDIR) help2man --no-info --version-string=$(DEB_VERSION_UPSTREAM)
+execute_after_dh_auto_install:
+	mkdir -p debian/man
+	$(H) --name="approve a repo's secrets and back them up, through unambientd" --output=debian/man/unambient.1 $(B)/unambient
+	$(H) --name="broker of OpenBao items and trusted path on a text console" --output=debian/man/unambientd.1 $(B)/unambientd
+	$(H) --name="set up a host's OpenBao for unambientd, unattended" --output=debian/man/unambient-bootstrap.1 $(B)/unambient-bootstrap
+
+execute_after_dh_install:
+	install -D -m 0644 systemd/openbao.service.d-unambient.conf \
+	  debian/unambient/usr/lib/systemd/system/openbao.service.d/unambient.conf
+
+# Compat 13 does not run dh_installsysusers by itself.
+execute_before_dh_installsystemd:
+	dh_installsysusers
+
+# Nothing starts at install: unambient-bootstrap needs /etc/unambient/backup-recipients.txt first.
+override_dh_installsystemd:
+	dh_installsystemd --no-start --name=unambientd
+	dh_installsystemd --no-start --name=unambient-seal-key
+	dh_installsystemd --no-start --name=unambient-bootstrap

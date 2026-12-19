@@ -11,6 +11,3 @@ Before=unambientd.service
 Type=oneshot
 ExecStart=/usr/bin/unambient-bootstrap init
 RemainAfterExit=yes
-
-[Install]
-RequiredBy=unambientd.service

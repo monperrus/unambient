@@ -1,0 +1,2 @@
+# unambientd's system user; OpenBao's own user and group come with the openbao package.
+u! unambient - "unambient broker" /var/lib/unambient
