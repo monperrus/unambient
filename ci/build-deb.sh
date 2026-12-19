@@ -18,5 +18,5 @@ if [ -n "${DEB_VERSION:-}" ]; then
     dch --newversion "$DEB_VERSION" --distribution resolute --force-distribution "Build of ${DEB_COMMIT:-an unrecorded commit}."
 fi
 dpkg-buildpackage -us -uc -b
-cp ../unambient_*_all.deb /out/
+cp ../*.deb /out/
 lintian --fail-on error,warning --info ../unambient_*.changes | tee /out/lintian.txt

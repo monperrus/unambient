@@ -1,0 +1,4 @@
+debian/unambient-archive-keyring.pgp usr/share/keyrings/
+apt/unambient.sources etc/apt/sources.list.d/
+apt/unambient.pref etc/apt/preferences.d/
+apt/51unambient-unattended-upgrades etc/apt/apt.conf.d/

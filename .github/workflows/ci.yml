@@ -81,7 +81,7 @@ jobs:
         with:
           name: unambient-deb
           path: |
-            dist/unambient_*_all.deb
+            dist/unambient*_all.deb
             dist/VERSION
 
   nix:
@@ -100,25 +100,49 @@ jobs:
       - name: nix flake check (package with its tests, NixOS VM test with a software TPM)
         run: nix flake check -L
 
-  # Every commit on main whose jobs all pass becomes a GitHub release carrying its .deb.
+  # Every commit on main whose jobs all pass becomes a GitHub release carrying its .debs and the apt
+  # index (Packages, Release, InRelease) that apt reads from releases/latest/download/ (apt/README.md).
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, deb, nix]
     runs-on: ubuntu-24.04
+    environment: release  # holds APT_SIGNING_KEY; only main may deploy to it
     permissions:
       contents: write
+    env:
+      OPENBAO_VERSION: "2.7.4"
+      OPENBAO_DEB_SHA256: "7798f67147dbde874f3169ded29fa1fb9978034a5eda2f03c190e2f8e4361816"
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: unambient-deb
           path: dist
-      - name: release v<version> with the .deb and its sha256
+      - name: apt index, signed
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          sudo apt-get install -y -q dpkg-dev apt-utils
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 0700 "$GNUPGHOME"
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
+          gpg --batch --list-secret-keys --with-colons | grep -q "^fpr:::::::::743D96817E26754CA32060F2CF5E8F201F054E95:" ||
+            { echo "APT_SIGNING_KEY is not the key in debian/unambient-archive-keyring.pgp" >&2; exit 1; }
+          version=$(cat dist/VERSION)
+          bash ci/apt-index.sh dist "v${version}"
+      - name: release v<version> with the .debs, SHA256SUMS and the apt index
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat dist/VERSION)
           cd dist
-          sha256sum unambient_*_all.deb > SHA256SUMS
-          gh release create "v${version}" unambient_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "unambient ${version}" \
-            --notes "Built and tested by CI from ${GITHUB_SHA}: \`apt install ./openbao_2.7.4_linux_amd64.deb ./$(ls unambient_*_all.deb)\`; see README.md."
+          sha256sum unambient*_all.deb > SHA256SUMS
+          gh release create "v${version}" unambient*_all.deb SHA256SUMS Packages Packages.gz Release Release.gpg InRelease \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "unambient ${version}" \
+            --notes "Built and tested by CI from ${GITHUB_SHA}. apt source: install unambient-archive-keyring (apt/README.md)."
+      - name: apt installs this version from the live repository
+        run: |
+          curl -sSfL --proto '=https' -o dist/openbao.deb \
+            "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/openbao_${OPENBAO_VERSION}_linux_amd64.deb"
+          echo "$OPENBAO_DEB_SHA256  dist/openbao.deb" | sha256sum -c -
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out:ro" ubuntu:26.04 bash /src/ci/test-apt-repo.sh "$(cat dist/VERSION)"

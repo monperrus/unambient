@@ -21,10 +21,11 @@ Not yet: the runner (`StartRun`), `Get` for runs, the `keyring` backend. Until r
 
 ### Debian or Ubuntu package
 
-Every commit on main whose CI passes is a GitHub release carrying `unambient_<version>_all.deb` (built on Ubuntu 26.04) and its `SHA256SUMS`; `ci/build-deb.sh` builds it locally in a container. It depends on upstream's `openbao` .deb. As root:
+Every commit on main whose CI passes is a GitHub release carrying `unambient_<version>_all.deb` (built on Ubuntu 26.04), `unambient-archive-keyring_<version>_all.deb` and an apt index, so `apt upgrade` and unattended-upgrades follow the releases once `unambient-archive-keyring` is installed: see `apt/README.md`. `ci/build-deb.sh` builds the packages locally in a container. unambient depends on upstream's `openbao` .deb. As root:
 
 ```
-apt install ./openbao_2.7.4_linux_amd64.deb ./unambient_0.1.0_all.deb
+apt install ./openbao_2.7.4_linux_amd64.deb ./unambient-archive-keyring_<version>_all.deb
+apt update && apt install unambient
 cp RECIPIENTS /etc/unambient/backup-recipients.txt   # age recipients of the backups and the recovery key
 systemctl restart openbao && systemctl start unambientd
 ```

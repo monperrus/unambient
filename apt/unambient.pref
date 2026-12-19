@@ -1,0 +1,5 @@
+# Packages from github.com never outrank the distribution's (Debian wiki DebianRepository/UseThirdParty:
+# priority 100 still upgrades what is installed from here, never replaces another origin's package).
+Package: *
+Pin: origin github.com
+Pin-Priority: 100

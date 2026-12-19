@@ -41,7 +41,7 @@ check "a user outside group openbao does not" sh -c 'setpriv --reuid=nobody --re
   env HOME=/tmp BAO_ADDR=unix:///run/openbao/openbao.sock bao status; [ $? -eq 1 ]'
 kill %1 || true
 check "unambientd is enabled at boot" test -L /etc/systemd/system/multi-user.target.wants/unambientd.service
-check "nothing was started (no recipients yet)" test ! -e /etc/credstore.encrypted/unambient.bao-token
+check "OpenBao was not initialised at install (no recipients yet)" test ! -e /etc/credstore.encrypted/unambient.bao-token
 apt-get purge -y -qq unambient > /dev/null
 check "purge removes the configuration" test ! -e /etc/unambient/openbao.hcl
 [ "$fails" -eq 0 ]

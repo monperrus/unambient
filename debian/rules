@@ -1,5 +1,7 @@
 #!/usr/bin/make -f
 export PYBUILD_NAME=unambient
+# Two binary packages: the Python code goes to unambient, not debian/tmp.
+export PYBUILD_DESTDIR=debian/unambient
 include /usr/share/dpkg/pkg-info.mk
 
 %:
@@ -25,8 +27,10 @@ execute_after_dh_install:
 execute_before_dh_installsystemd:
 	dh_installsysusers
 
-# Nothing starts at install: unambient-bootstrap needs /etc/unambient/backup-recipients.txt first.
+# unambientd is started at install (skipped while it has no token: its ConditionPathExists) and
+# restarted after each upgrade, so unattended-upgrades puts new code in service. The bootstrap and
+# seal-key units only run when pulled by unambientd and openbao.
 override_dh_installsystemd:
-	dh_installsystemd --no-start --name=unambientd
+	dh_installsystemd --name=unambientd
 	dh_installsystemd --no-start --name=unambient-seal-key
 	dh_installsystemd --no-start --name=unambient-bootstrap

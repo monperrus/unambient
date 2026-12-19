@@ -1,0 +1,4 @@
+# This package exists to add unambient's repository: its source, pin and unattended-upgrades origin
+# (apt/README.md), with the key scoped to it by Signed-By, not in apt's global trust store.
+unambient-archive-keyring: package-installs-apt-sources [etc/apt/sources.list.d/unambient.sources]
+unambient-archive-keyring: package-installs-apt-preferences [etc/apt/preferences.d/unambient.pref]

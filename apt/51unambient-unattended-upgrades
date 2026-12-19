@@ -1,0 +1,2 @@
+// unattended-upgrades also upgrades the packages of unambient's repository (Origin: unambient in its Release file).
+Unattended-Upgrade::Origins-Pattern:: "origin=unambient";

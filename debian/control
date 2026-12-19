@@ -36,3 +36,15 @@ Description: secrets brokered by workload identity instead of ambient uid access
  unambient), the unambient command, a first-boot bootstrap that initialises
  OpenBao with a TPM-sealed static seal and no root token left, and the
  OpenBao configuration that makes unambientd its only client.
+
+Package: unambient-archive-keyring
+Architecture: all
+Depends: ${misc:Depends}
+Recommends: unattended-upgrades
+Multi-Arch: foreign
+Description: apt source and signing key of unambient's repository
+ Installs the OpenPGP key that signs unambient's apt repository, the apt
+ source that points at it (index files attached to the latest GitHub release
+ of monperrus/unambient), a pin keeping its packages from outranking the
+ distribution's, and an unattended-upgrades origin, so that apt upgrade and
+ unattended-upgrades install new versions of unambient.

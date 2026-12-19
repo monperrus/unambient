@@ -1,0 +1,6 @@
+# unambient's apt repository: the index files are assets of the latest GitHub release
+# (https://github.com/monperrus/unambient/blob/main/apt/README.md), signed by the key below.
+Types: deb
+URIs: https://github.com/monperrus/unambient/releases/latest/download/
+Suites: ./
+Signed-By: /usr/share/keyrings/unambient-archive-keyring.pgp
