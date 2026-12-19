@@ -2,7 +2,8 @@
 
 `apt update` and `apt upgrade` (and unattended-upgrades) install new versions of unambient from
 GitHub releases, with no server, no GitHub Pages site and no third-party host. The repository is a
-Debian *flat repository* whose files are assets of the latest GitHub release. It carries unambient,
+Debian *flat repository* whose files are assets of the latest GitHub release (the technique, for any
+project: https://gist.github.com/monperrus/6e940729d967b400c0d9b6cfbd4d41a9). It carries unambient,
 `unambient-archive-keyring` and upstream's OpenBao .debs (amd64, arm64), so OpenBao is upgraded the
 same way.
 
