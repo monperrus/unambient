@@ -7,6 +7,7 @@ any run, the unit matcher, and the pid-reuse race with a fake /proc.
 from __future__ import annotations
 
 import os
+import re
 import socket
 from pathlib import Path
 
@@ -53,6 +54,13 @@ def test_run_unit(cgroup: str, owner: int, unit: str | None) -> None:
 ])
 def test_service_unit(cgroup: str, owner: int, service: str | None) -> None:
     assert broker.run_unit(cgroup, owner_uid=lambda _c: owner, pattern=broker.SERVICE_UNIT) == service
+
+
+@pytest.mark.parametrize("pattern", [broker.RUN_UNIT, broker.SERVICE_UNIT])
+def test_a_cgroup_that_cannot_be_looked_up_is_no_unit(tmp_path: Path, pattern: re.Pattern[str]) -> None:
+    """No /sys/fs/cgroup (a build sandbox), or the unit just stopped."""
+    for unit in ("run-abc.service", "mailer.service"):
+        assert broker.run_unit(f"/system.slice/{unit}", cgroot=tmp_path, pattern=pattern) is None
 
 
 def fake_proc(tmp: Path, pidfd: int, pid: int, cgroup: str) -> Path:

@@ -378,7 +378,10 @@ def run_unit(cgroup: str, owner_uid: Any = None, cgroot: Path = Path("/sys/fs/cg
     m = pattern.match(cgroup)
     if not m:
         return None
-    uid = owner_uid(cgroup) if owner_uid else (cgroot / cgroup.lstrip("/")).stat().st_uid
+    try:
+        uid = owner_uid(cgroup) if owner_uid else (cgroot / cgroup.lstrip("/")).stat().st_uid
+    except OSError:  # the unit just stopped, or no cgroup file system here
+        return None
     return m.group(1) if uid == 0 else None
 
 
