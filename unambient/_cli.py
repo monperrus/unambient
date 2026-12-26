@@ -1,6 +1,6 @@
 """unambient: the operator's side of the broker, unambientd.
 
-    unambient trust [REPO]           ask unambientd to trust REPO's secretspec.toml (default: the current repo)
+    unambient trust [REPO]           ask unambientd to trust REPO's agent-permissions.toml (default: the current repo)
     unambient import SERVICE NAME    copy the Secret Service item (service=SERVICE, username=NAME) into OpenBao, to migrate it
     unambient backup -o FILE [--json]  write every OpenBao item (kv/agents), age-encrypted, to FILE
     unambient restore -              write back the items of a decrypted backup read on stdin
@@ -50,6 +50,7 @@ SOCK = os.environ.get("UNAMBIENT_SOCKET", "/run/unambient/trust.sock")
 IFACE = "org.unambient.Trust"
 BACKUP_FORMATS_READ = ("unambient-backup/1", "secretd-backup/1")  # secretd-backup/1: the prototype's name, same layout
 USER_LINK = 0x00100000  # KEY_USR_LINK
+MANIFESTS = ("agent-permissions.toml", "secretspec.toml")  # the second is its former name, still read
 
 
 def git(repo: Path, *args: str) -> str:
@@ -60,7 +61,15 @@ def repo_paths(repo: Path) -> tuple[str, Path]:
     """(absolute git common dir, the manifest path at the top of the work tree)."""
     top = Path(git(repo, "rev-parse", "--show-toplevel"))
     common = Path(git(repo, "rev-parse", "--git-common-dir"))
-    return str((top / common).resolve() if not common.is_absolute() else common.resolve()), top / "secretspec.toml"
+    return str((top / common).resolve() if not common.is_absolute() else common.resolve()), find_manifest(top)
+
+
+def find_manifest(top: Path) -> Path:
+    """The repo's manifest, under its name or its former one; the path of the new name when there is none."""
+    new, old = (top / name for name in MANIFESTS)
+    if new.exists() and old.exists() and not new.samefile(old):
+        raise SystemExit(f"unambient: {top} has both {new.name} and {old.name}: keep only {new.name}")
+    return old if old.exists() and not new.exists() else new
 
 
 def session_rdescribe() -> str:
@@ -208,7 +217,7 @@ def restore(stream: Any, sock_path: str | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="unambient", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("trust", help="trust a repo's secretspec.toml (approve on Ctrl+Alt+F12)")
+    t = sub.add_parser("trust", help="trust a repo's agent-permissions.toml (approve on Ctrl+Alt+F12)")
     t.add_argument("repo", nargs="?", type=Path, default=Path.cwd())
     i = sub.add_parser("import", help="copy a Secret Service item into OpenBao (approve on Ctrl+Alt+F12)")
     i.add_argument("service")

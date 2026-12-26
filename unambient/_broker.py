@@ -1,4 +1,4 @@
-"""unambientd: approve a repo's secretspec.toml on the text console, then grant it its secrets in OpenBao.
+"""unambientd: approve a repo's agent-permissions.toml on the text console, then grant it its secrets in OpenBao.
 
 The broker. It runs as system user `unambient`, with a virtual console (tty12 by default) as its
 stdin and stdout (systemd TTYPath=), and speaks Varlink on /run/unambient/trust.sock (interface

@@ -192,7 +192,7 @@ def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    (repo / "secretspec.toml").write_text(MANIFEST)
+    (repo / "agent-permissions.toml").write_text(MANIFEST)
     return repo
 
 
@@ -228,6 +228,19 @@ def test_secrets_trust_stores_the_token_under_its_manifest_hash(rig: Rig, tmp_pa
     assert broker.Bao(rig.url, tok).call("GET", "auth/token/lookup-self")["data"]["meta"]["common_dir"] == common
 
 
+def test_the_manifest_is_found_under_both_names(tmp_path: Path) -> None:
+    new, old = tmp_path / "agent-permissions.toml", tmp_path / "secretspec.toml"
+    assert cli.find_manifest(tmp_path) == new  # none: the error names the new one
+    old.write_text(MANIFEST)
+    assert cli.find_manifest(tmp_path) == old
+    new.write_text(MANIFEST)
+    with pytest.raises(SystemExit, match="has both"):
+        cli.find_manifest(tmp_path)
+    old.unlink()
+    old.symlink_to(new.name)
+    assert cli.find_manifest(tmp_path) == new
+
+
 def test_manifest_edited_during_approval_is_refused_and_the_token_revoked(rig: Rig, tmp_path: Path,
                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
@@ -235,7 +248,7 @@ def test_manifest_edited_during_approval_is_refused_and_the_token_revoked(rig: R
     real = cli.revoke_self
     monkeypatch.setattr(cli, "revoke_self", lambda tok: (tokens.append(tok), real(tok)))
     rc, stored = _client(rig, repo, monkeypatch,
-                         lambda: (repo / "secretspec.toml").write_text(MANIFEST + '\n[agent.access."svc/beta"]\n'))
+                         lambda: (repo / "agent-permissions.toml").write_text(MANIFEST + '\n[agent.access."svc/beta"]\n'))
     assert rc == 3 and stored == []
     with pytest.raises(RuntimeError, match="HTTP 403"):
         broker.Bao(rig.url, tokens[0]).call("GET", "auth/token/lookup-self")
