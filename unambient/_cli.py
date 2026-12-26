@@ -2,6 +2,7 @@
 
     unambient trust [REPO]           ask unambientd to trust REPO's agent-permissions.toml (default: the current repo)
     unambient import SERVICE NAME    copy the Secret Service item (service=SERVICE, username=NAME) into OpenBao, to migrate it
+              [--for UNIT] [--stdin]  let the system service UNIT read it; take the value from stdin
     unambient backup -o FILE [--json]  write every OpenBao item (kv/agents), age-encrypted, to FILE
     unambient restore -              write back the items of a decrypted backup read on stdin
     unambient whoami                 print how unambientd identifies this process (uid, AppArmor label, run unit)
@@ -17,7 +18,9 @@ revoked, not stored.
 
 `unambient import` reads the item with secret-tool (its value never in argv or on screen) and sends it
 to unambientd, which asks on Ctrl+Alt+F12 and writes it to kv/data/agents/<SERVICE>/<NAME>. Agent sessions
-whose approved manifest grants that item then get it in their session keyring.
+whose approved manifest grants that item then get it in their session keyring. With --for mailer.service, the
+same approval lets that system service read the item from unambientd at any time, with no token and no copy of its
+own. With --stdin the value comes from a pipe instead of the Secret Service; one final newline is dropped.
 
 `unambient backup` asks unambientd, which needs no approval for it: unambientd encrypts to the recipients
 installed with it (/etc/unambient/backup-recipients.txt), never to one the caller names, so the file is
@@ -160,17 +163,22 @@ def secret_service_value(service: str, name: str) -> str | None:
     return r.stdout if r.returncode == 0 and r.stdout else None
 
 
-def import_item(service: str, name: str) -> int:
-    value = secret_service_value(service, name)
+def import_item(service: str, name: str, reader: str | None = None, stream: Any = None) -> int:
+    value = secret_service_value(service, name) if stream is None else stream.read().removesuffix("\n")
+    if stream is not None and not value:
+        print("unambient: no value on stdin", file=sys.stderr)
+        return 1
     if value is None:
         print(f"unambient: no Secret Service item with service={service!r} username={name!r}", file=sys.stderr)
         return 1
-    msg = varlink_call("Import", {"service": service, "name": name, "value": value}, announce)
-    del value
+    params = {"service": service, "name": name, "value": value} | ({"reader": reader} if reader else {})
+    msg = varlink_call("Import", params, announce)
+    del value, params
     if "error" in msg:
         print(f"unambient: {msg['error'].rsplit('.', 1)[-1]}: {msg['parameters'].get('message', '')}", file=sys.stderr)
         return 2 if msg["error"].endswith((".Refused", ".Timeout")) else 1
-    print(f"imported {service}/{name} into OpenBao (version {msg['parameters']['version']})")
+    print(f"imported {service}/{name} into OpenBao (version {msg['parameters']['version']})"
+          + (f", readable by {reader}" if reader else ""))
     return 0
 
 
@@ -222,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("import", help="copy a Secret Service item into OpenBao (approve on Ctrl+Alt+F12)")
     i.add_argument("service")
     i.add_argument("name")
+    i.add_argument("--for", dest="reader", metavar="UNIT", help="let this system service read it, e.g. mailer.service")
+    i.add_argument("--stdin", action="store_true", help="read the value from stdin (a pipe), not the Secret Service")
     b = sub.add_parser("backup", help="write every OpenBao item, age-encrypted by unambientd, to a file")
     b.add_argument("-o", "--output", type=Path, required=True)
     b.add_argument("--json", action="store_true", help="print items, recipients and the file as JSON")
@@ -238,10 +248,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "backup":
         return backup(args.output, args.json)
     if args.cmd == "import":
-        if shutil.which("secret-tool") is None:
+        if not args.stdin and shutil.which("secret-tool") is None:
             print("unambient: secret-tool (libsecret-tools) is required", file=sys.stderr)
             return 1
-        return import_item(args.service, args.name)
+        return import_item(args.service, args.name, args.reader, sys.stdin if args.stdin else None)
     if shutil.which("keyctl") is None:
         print("unambient: keyctl (keyutils) is required", file=sys.stderr)
         return 1

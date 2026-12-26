@@ -5,13 +5,14 @@ stdin and stdout (systemd TTYPath=), and speaks Varlink on /run/unambient/trust.
 org.unambient.Trust):
 
     Trust(common_dir, manifest) -> code (first reply, with "more"), then token, sha256, policy, ttl
-    Import(service, name, value) -> code (first reply, with "more"), then version
+    Import(service, name, value[, reader]) -> code (first reply, with "more"), then version
     Backup() -> backup (base64 of an age file), items, recipients
     Restore(items) -> code (first reply, with "more"), then written, unchanged
     WhoAmI() -> uid, label, unit (the caller's workload identity)
     Get(token, items) -> ttl, items (each service, name, value or null), read with the caller's trust token
+    GetForService(items) -> items (each service, name, value or null), for the system service that calls
     Revoke(token) -> revoked (the caller's trust token)
-    errors: InvalidManifest, InvalidItem, InvalidToken, Refused, Timeout, NoRecipients
+    errors: InvalidManifest, InvalidItem, InvalidToken, NotAService, Refused, Timeout, NoRecipients
 
 A Trust call shows on the console who asked (pid, command line, terminal, and a red flag when the caller
 descends from an agent session), the repo, the diff from its last trusted manifest, the secrets
@@ -24,7 +25,12 @@ OpenBao token (policy unambientd, periodic) comes from the systemd credential un
 An Import call (from `unambient import`, which reads the value from the operator's Secret Service, to migrate it)
 shows on the console who asked, the item, the value's length (never the value), whether it replaces a
 stored version, the projects whose trusted manifest grants it, and a code. On `yes` it writes the
-value to kv/data/agents/<service>/<name>.
+value to kv/data/agents/<service>/<name>. With `reader`, the name of a system service such as
+mailer.service, the console shows it too, and the same `yes` lets that service read the item from then on.
+
+A GetForService call returns the items whose approved readers include the caller's service. The service is
+the one PID 1 started: it is read from the kernel (SO_PEERPIDFD, then the root-owned cgroup), so it holds
+no token, and no process outside its unit can pass for it. Each delivery is logged.
 
 A Backup call needs no approval: it reads every item under kv/data/agents/ (latest version) and
 returns them as one JSON document age-encrypted to the recipients in UNAMBIENT_BACKUP_RECIPIENTS
@@ -320,6 +326,16 @@ def safe_part(part: str, where: str, error: str = "InvalidManifest") -> None:
         raise TrustError(error, f"{where}: unsafe service or name {part!r}")
 
 
+def check_items(items: Any) -> None:
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_GET:
+        raise TrustError("InvalidItem", f"items must be a list of 1 to {MAX_GET}")
+    for it in items:
+        if not isinstance(it, dict):
+            raise TrustError("InvalidItem", "each item needs service and name")
+        safe_part(str(it.get("service", "")), "service", "InvalidItem")
+        safe_part(str(it.get("name", "")), "name", "InvalidItem")
+
+
 def kv_path(service: str, name: str) -> str:
     """The item's path under kv/data/ or kv/metadata/, URL-quoted (names may hold spaces or @)."""
     return quote(f"agents/{service}/{name}", safe="/")
@@ -339,6 +355,9 @@ def peer_pid(conn: socket.socket) -> tuple[int, int]:
 
 SO_PEERPIDFD = 77  # Linux 6.5; Python's socket module has no name for it yet
 RUN_UNIT = re.compile(r"^/system\.slice/(run-[A-Za-z0-9_-]+\.service)(?:/.*)?$")
+# A system service other than a run: transient names (run-*) are given by whoever starts them.
+SERVICE_NAME = r"(?!run-)[A-Za-z0-9][A-Za-z0-9@._-]*\.service"
+SERVICE_UNIT = re.compile(rf"^/system\.slice/(?:system-[^/]+\.slice/)?({SERVICE_NAME})(?:/.*)?$")
 
 
 def pidfd_pid(pidfd: int, proc: Path = Path("/proc")) -> int:
@@ -349,12 +368,14 @@ def pidfd_pid(pidfd: int, proc: Path = Path("/proc")) -> int:
     return -1
 
 
-def run_unit(cgroup: str, owner_uid: Any = None, cgroot: Path = Path("/sys/fs/cgroup")) -> str | None:
+def run_unit(cgroup: str, owner_uid: Any = None, cgroot: Path = Path("/sys/fs/cgroup"),
+             pattern: re.Pattern[str] = RUN_UNIT) -> str | None:
     """The run unit (`run-<id>.service` in system.slice) of a cgroup v2 path, if its cgroup is root-owned.
 
     System unit cgroups are created by PID 1 and owned by root, so no user process can join them;
-    a same-named cgroup delegated to a user (under user.slice) does not match."""
-    m = RUN_UNIT.match(cgroup)
+    a same-named cgroup delegated to a user (under user.slice) does not match.
+    With pattern=SERVICE_UNIT, the system service instead."""
+    m = pattern.match(cgroup)
     if not m:
         return None
     uid = owner_uid(cgroup) if owner_uid else (cgroot / cgroup.lstrip("/")).stat().st_uid
@@ -374,11 +395,11 @@ def peer_identity(conn: socket.socket, proc: Path = Path("/proc"), owner_uid: An
     except OSError:
         label = ""
     label = re.sub(r" \((enforce|complain|kill|unconfined|prompt)\)$", "", label)
-    unit = None
+    unit = service = None
     try:
         pidfd = conn.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
     except OSError:
-        return {"uid": uid, "label": label, "unit": None}
+        return {"uid": uid, "label": label, "unit": None, "service": None}
     try:
         pid = pidfd_pid(pidfd, proc)
         if pid > 0:
@@ -389,9 +410,10 @@ def peer_identity(conn: socket.socket, proc: Path = Path("/proc"), owner_uid: An
             cgroup = next((x[3:] for x in lines if x.startswith("0::")), "")
             if pidfd_pid(pidfd, proc) == pid:
                 unit = run_unit(cgroup, owner_uid)
+                service = run_unit(cgroup, owner_uid, pattern=SERVICE_UNIT)
     finally:
         os.close(pidfd)
-    return {"uid": uid, "label": label, "unit": unit}
+    return {"uid": uid, "label": label, "unit": unit, "service": service}
 
 
 def tty_name(tty_nr: int) -> str:
@@ -466,12 +488,16 @@ def who(req: dict[str, Any]) -> str:
 
 
 def render_import(req: dict[str, Any], service: str, name: str, length: int, version: int,
-                  granted_in: list[str], code: str) -> str:
+                  granted_in: list[str], code: str, readers: list[str] | None = None, reader: str | None = None) -> str:
     stored = f"replaces stored version {version}" if version else "new: nothing stored yet"
     projects = ", ".join(granted_in) or "none (no trusted manifest grants it yet)"
     return (f"{BOLD}unambient: import request{RESET}\n\n"
             f"item       {service}/{name}\nvalue      {length} characters, read from the Secret Service by the requester\n"
-            f"store      {stored}\ngranted in {projects}\n{who(req)}\n"
+            f"store      {stored}\ngranted in {projects}\n"
+            + (f"read by    {', '.join(readers)} (system service, already approved)\n" if readers else "")
+            + (f"{BOLD}NEW READER {reader}{RESET}: this system service may read the item at any time, without asking\n"
+               if reader else "")
+            + f"{who(req)}\n"
             f"code: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
 
 
@@ -502,6 +528,7 @@ class Broker:
                  recipients: Path = Path(BACKUP_RECIPIENTS)) -> None:
         self.bao, self.console, self.state, self.timeout = bao, console, state, timeout
         self.recipients = recipients
+        self.readers_path = state / "readers.json"
         self.lock = threading.Lock()  # one request on the console at a time
 
     def trusted_path(self, common_dir: str) -> Path:
@@ -550,9 +577,47 @@ class Broker:
                 continue
         return out
 
-    def import_item(self, service: str, name: str, value: Any, req: dict[str, Any], send_code: Any) -> dict[str, Any]:
+    def readers(self) -> dict[str, list[str]]:
+        """The system services approved to read each item, by "<service>/<name>"."""
+        try:
+            return {str(k): [str(u) for u in v] for k, v in json.loads(self.readers_path.read_text()).items()}
+        except FileNotFoundError:
+            return {}
+
+    def add_reader(self, item: str, reader: str) -> None:
+        """Called with the lock held, after the approval."""
+        known = self.readers()
+        known[item] = sorted({*known.get(item, []), reader})
+        part = self.readers_path.with_suffix(".part")
+        part.write_text(json.dumps(known, indent=1, sort_keys=True))
+        part.replace(self.readers_path)
+
+    def get_for_service(self, unit: str | None, items: Any) -> dict[str, Any]:
+        """The items whose approved readers include `unit`; the others come back with value null."""
+        if unit is None:
+            raise TrustError("NotAService", "only a process of a system service may ask")
+        check_items(items)
+        known, out = self.readers(), []
+        for it in items:
+            service, name = str(it["service"]), str(it["name"])
+            value = None
+            if unit in known.get(f"{service}/{name}", []):
+                try:
+                    value = self.bao.call("GET", f"kv/data/{kv_path(service, name)}")["data"]["data"].get("value")
+                except NotFound:
+                    pass
+            print(f"unambientd: {service}/{name} {'delivered' if value is not None else 'NOT delivered'} to {unit}",
+                  file=sys.stderr, flush=True)
+            out.append({"service": service, "name": name, "value": value})
+        return {"items": out}
+
+    def import_item(self, service: str, name: str, value: Any, req: dict[str, Any], send_code: Any,
+                    reader: Any = None) -> dict[str, Any]:
         safe_part(service, "service", "InvalidItem")
         safe_part(name, "name", "InvalidItem")
+        if reader is not None and not (isinstance(reader, str) and re.fullmatch(SERVICE_NAME, reader)):
+            raise TrustError("InvalidItem", "reader must be the name of a system service, such as mailer.service")
+        item = f"{service}/{name}"
         if not isinstance(value, str) or not 0 < len(value) <= 65536:
             raise TrustError("InvalidItem", "the value must be 1 to 65536 characters")
         path = kv_path(service, name)
@@ -563,8 +628,9 @@ class Broker:
         code = code_words()
         send_code(code)
         with self.lock:
-            self.console.show(render_import(req, service, name, len(value), version,
-                                            self.granted_in(service, name), code))
+            readers = self.readers().get(item, [])
+            self.console.show(render_import(req, service, name, len(value), version, self.granted_in(service, name),
+                                            code, readers, reader if reader not in readers else None))
             answer = self.console.ask("type yes to import, anything else to refuse: ", self.timeout)
             if answer is None:
                 self.console.show("timed out: refused\n")
@@ -574,6 +640,8 @@ class Broker:
                 raise TrustError("Refused", "refused on the console")
             out = self.bao.call("POST", f"kv/data/{path}", {"data": {"value": value}})
             new = int(out["data"]["version"])
+            if reader is not None:
+                self.add_reader(item, reader)
             self.console.show(f"imported: {service}/{name} (version {new})\nswitch back with Ctrl+Alt+F7\n")
         return {"version": new}
 
@@ -636,13 +704,7 @@ class Broker:
         An item the token does not grant, or that OpenBao does not hold, comes back with value null."""
         if not isinstance(token, str) or not token:
             raise TrustError("InvalidToken", "a trust token is required")
-        if not isinstance(items, list) or not 1 <= len(items) <= MAX_GET:
-            raise TrustError("InvalidItem", f"items must be a list of 1 to {MAX_GET}")
-        for it in items:
-            if not isinstance(it, dict):
-                raise TrustError("InvalidItem", "each item needs service and name")
-            safe_part(str(it.get("service", "")), "service", "InvalidItem")
-            safe_part(str(it.get("name", "")), "name", "InvalidItem")
+        check_items(items)
         caller = Bao(self.bao.addr, token)
         try:
             me = caller.call("GET", "auth/token/lookup-self")
@@ -715,6 +777,11 @@ def handle(conn: socket.socket, td: Broker) -> None:
                            else td.revoke(params.get("token"))})
                 except TrustError as e:
                     reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
+            elif method == f"{IFACE}.GetForService":
+                try:
+                    reply({"parameters": td.get_for_service(peer_identity(conn)["service"], params.get("items"))})
+                except TrustError as e:
+                    reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
             elif method == f"{IFACE}.Backup":
                 try:
                     reply({"parameters": td.backup()})
@@ -734,7 +801,7 @@ def handle(conn: socket.socket, td: Broker) -> None:
                         out = td.restore(params.get("items"), requester(pid), send_code)
                     else:
                         out = td.import_item(params.get("service", ""), params.get("name", ""),
-                                             params.get("value"), requester(pid), send_code)
+                                             params.get("value"), requester(pid), send_code, params.get("reader"))
                     reply({"parameters": out})
                 except TrustError as e:
                     reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})

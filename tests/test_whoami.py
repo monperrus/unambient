@@ -40,6 +40,21 @@ def test_run_unit(cgroup: str, owner: int, unit: str | None) -> None:
     assert broker.run_unit(cgroup, owner_uid=lambda _c: owner) == unit
 
 
+@pytest.mark.parametrize("cgroup,owner,service", [
+    ("/system.slice/mailer.service", 0, "mailer.service"),
+    ("/system.slice/mailer.service/child", 0, "mailer.service"),
+    ("/system.slice/system-mailer.slice/mailer@a.service", 0, "mailer@a.service"),
+    ("/system.slice/mailer.service", 1001, None),           # delegated to a user
+    ("/system.slice/run-abc.service", 0, None),             # transient: whoever starts it names it
+    ("/system.slice/evil.service.d/mailer.service", 0, None),
+    ("/user.slice/user-1001.slice/user@1001.service/app.slice/mailer.service", 1001, None),
+    ("/user.slice/user-1001.slice/user@1001.service/system.slice/mailer.service", 0, None),
+    ("", 0, None),
+])
+def test_service_unit(cgroup: str, owner: int, service: str | None) -> None:
+    assert broker.run_unit(cgroup, owner_uid=lambda _c: owner, pattern=broker.SERVICE_UNIT) == service
+
+
 def fake_proc(tmp: Path, pidfd: int, pid: int, cgroup: str) -> Path:
     (tmp / "self" / "fdinfo").mkdir(parents=True)
     (tmp / "self" / "fdinfo" / str(pidfd)).write_text(f"pos:\t0\nPid:\t{pid}\nNSpid:\t{pid}\n")
@@ -70,7 +85,14 @@ def test_peer_in_a_run_gets_its_unit(tmp_path: Path) -> None:
     peer = PeerStub()
     proc = fake_proc(tmp_path, peer.pidfd, 4242, "/system.slice/run-x1.service")
     ident = broker.peer_identity(peer, proc=proc, owner_uid=lambda _c: 0)  # type: ignore[arg-type]
-    assert ident == {"uid": 1001, "label": "agent", "unit": "run-x1.service"}
+    assert ident == {"uid": 1001, "label": "agent", "unit": "run-x1.service", "service": None}
+
+
+def test_peer_in_a_system_service_gets_its_name_and_no_unit(tmp_path: Path) -> None:
+    peer = PeerStub()
+    proc = fake_proc(tmp_path, peer.pidfd, 4242, "/system.slice/mailer.service")
+    ident = broker.peer_identity(peer, proc=proc, owner_uid=lambda _c: 0)  # type: ignore[arg-type]
+    assert (ident["unit"], ident["service"]) == (None, "mailer.service")
 
 
 def test_pid_reused_between_reads_gives_no_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

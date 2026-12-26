@@ -36,7 +36,7 @@ Every workload that may use a secret runs as a run: a unit that the kernel ident
   - An audit device, copied to an append-only remote so that root on the host cannot erase it.
   - No live root token: the bootstrap revokes it once the broker holds its own token. Break-glass is `generate-root` with the recovery key, kept age-encrypted to the backup recipients; root on the host opens the endpoint for it (`disable_unauthed_generate_root_endpoints = false` on the listener), which OpenBao keeps closed otherwise.
 - **The TPM.** It seals OpenBao's seal key and unambientd's token, and holds non-exportable SSH and GPG keys.
-- **Proxies** (one system user each). An HTTP credential proxy adds a credential to requests and allows only listed routes per item (Stripe reads but no payouts, DNS records of named zones only). IMAP and SMTP go through an ops daemon that holds the mailbox credential.
+- **Proxies** (one system user each). An HTTP credential proxy adds a credential to requests and allows only listed routes per item (Stripe reads but no payouts, DNS records of named zones only). IMAP and SMTP go through an ops daemon, which asks unambientd for the mailbox password at each use.
 - **a Python `keyring` backend** (inside the run, as the operator's uid). Existing scripts keep calling `keyring.get_password(service, name)`; inside a run it asks unambientd.
 
 Each component runs as its own user, and the users form trust zones:
@@ -113,7 +113,7 @@ Each component runs as its own user, and the users form trust zones:
   type yes to approve, anything else to refuse:
   ```
 - **Per-operation approval.** Irreversible operations (moving money, signing, decrypting an archive) need a confirmation each time, and the console shows what is being done.
-- **Writing an item.** A value enters through unambientd: the console shows who asks, the item, the value's length (never the value), whether it replaces a stored version and which approved manifests grant it, and on `yes` unambientd writes it to `kv/agents/<service>/<name>`.
+- **Writing an item.** A value enters through unambientd: the console shows who asks, the item, the value's length (never the value), whether it replaces a stored version and which approved manifests grant it, the system services that may read it, and on `yes` unambientd writes it to `kv/agents/<service>/<name>`.
 
 ## Workload identity
 
@@ -122,7 +122,9 @@ A workload has three identities, each attested by the kernel and read by the bro
 - **Tool:** which program, confined how. The AppArmor label (`SO_PEERSEC`). A process cannot leave its profile; it can only enter a stricter one, so a label says "confined as an agent", not "is this run".
 - **Run:** which instance (this session, this job), for which approved policy. A transient system unit `run-<id>.service` with `User=` the operator and `AppArmorProfile=unambient-agent`. Its cgroup is created by PID 1 and owned by root: no process of the uid can join it or move its processes out, and with Yama `ptrace_scope=1` none can attach to its processes, since none is their ancestor.
 
-The broker maps a connection to its run: `SO_PEERPIDFD` → the pidfd's pid → `/proc/<pid>/cgroup` → the unit, then reads the pid again. If the caller exited in between, its pid may belong to another process, and the answer is "no run", never another run. A unit counts as a run only if its cgroup is `system.slice/run-<id>.service` and root-owned. `secrets whoami` prints how the broker sees its caller.
+The broker maps a connection to its run: `SO_PEERPIDFD` → the pidfd's pid → `/proc/<pid>/cgroup` → the unit, then reads the pid again. If the caller exited in between, its pid may belong to another process, and the answer is "no run", never another run. A unit counts as a run only if its cgroup is `system.slice/run-<id>.service` and root-owned. `unambient whoami` prints how the broker sees its caller.
+
+**System services.** A daemon with a user of its own (a mail or HTTP proxy) is identified the same way: its unit, `system.slice/<name>.service` with a root-owned cgroup, which only PID 1 can start. `unambient import SERVICE NAME --for <name>.service` stores an item and, on the same console approval, makes that unit a reader of it. `GetForService` then answers the unit with the current value, so the daemon keeps no copy and a rotated value needs no root. Approve only units that run nothing on behalf of the agents' uid: `cron.service`, for one, runs their jobs. Root withdraws a reader by editing `/var/lib/unambient/readers.json`.
 
 ## Modes of use
 
