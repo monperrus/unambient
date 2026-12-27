@@ -92,7 +92,13 @@ def varlink_trust(common_dir: str, manifest: str, on_code: Any, sock_path: str =
 
 def varlink_call(method: str, params: dict[str, Any], on_code: Any, sock_path: str = SOCK) -> dict[str, Any]:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(sock_path)
+    try:
+        s.connect(sock_path)
+    except PermissionError:
+        raise SystemExit(f"unambient: this process may not connect to {sock_path}:"
+                         " run it in your own terminal, not in an agent session") from None
+    except OSError as e:
+        raise SystemExit(f"unambient: cannot reach {sock_path} ({e.strerror}): is unambientd running?") from None
     s.sendall(json.dumps({"method": f"{IFACE}.{method}", "more": True, "parameters": params}).encode() + b"\0")
     buf = b""
     with s:
