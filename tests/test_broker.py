@@ -121,12 +121,37 @@ def test_yes_on_the_console_mints_a_token_limited_to_the_manifest(rig: Rig) -> N
     tok = broker.Bao(rig.url, out["token"])
     me = tok.call("GET", "auth/token/lookup-self")["data"]
     assert out["policy"] in me["policies"] and me["meta"]["common_dir"] == "/home/x/repo/.git"
-    assert me["meta"]["manifest_sha256"] == out["sha256"] and me["ttl"] <= 8 * 3600
+    assert me["meta"]["manifest_sha256"] == out["sha256"] and 8 * 3600 - 60 < me["ttl"] <= 8 * 3600
     assert tok.call("GET", "kv/data/agents/svc/alpha")["data"]["data"]["value"] == "dummy-alpha"
     with pytest.raises(RuntimeError, match="HTTP 403"):
         tok.call("GET", "kv/data/agents/svc/beta")
     with pytest.raises(RuntimeError, match="HTTP 403"):
         tok.call("PUT", f"sys/policies/acl/{out['policy']}", {"policy": 'path "kv/*" {capabilities=["read"]}'})
+
+
+def test_a_manifest_may_ask_for_a_longer_trust_and_the_console_says_so(rig: Rig) -> None:
+    t, res = rig.ask(MANIFEST + '\n[agent]\ntrust_ttl = "7d"\n', "/home/x/long/.git")
+    screen = rig.screen_until("type yes")
+    rig.type("yes\n")
+    t.join(10)
+    assert "trust 7d (longer than the default 8h)" in screen
+    out = res["msg"]["parameters"]
+    ttl = broker.Bao(rig.url, out["token"]).call("GET", "auth/token/lookup-self")["data"]["ttl"]
+    assert out["ttl"] == "7d" and 7 * 86400 - 60 < ttl <= 7 * 86400
+
+
+@pytest.mark.parametrize("ttl", ['"8d"', '"169h"', '"0h"', '"-1h"', '"7 days"', '"1d\\n"', '"\u0667d"', "7", "true"])
+def test_a_trust_ttl_over_7_days_or_malformed_is_refused_before_the_console(rig: Rig, ttl: str) -> None:
+    t, res = rig.ask(MANIFEST + f"\n[agent]\ntrust_ttl = {ttl}\n")
+    t.join(10)
+    assert res["msg"]["error"] == "org.unambient.Trust.InvalidManifest" and "code" not in res
+    assert "trust_ttl" in res["msg"]["parameters"]["message"] and rig.seen == ""
+
+
+def test_trust_ttl_bounds() -> None:
+    assert broker.trust_ttl(MANIFEST) == ("8h", 8 * 3600)
+    assert broker.trust_ttl('[agent]\ntrust_ttl = "1h"') == ("1h", 3600)
+    assert broker.trust_ttl('[agent]\ntrust_ttl = "168h"') == ("168h", 7 * 86400)
 
 
 def test_input_typed_before_the_prompt_does_not_approve(rig: Rig) -> None:

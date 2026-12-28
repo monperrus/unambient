@@ -19,8 +19,8 @@ descends from an agent session), the repo, the diff from its last trusted manife
 granted, and a 4-word code that the caller also shows in the operator's terminal. Nothing typed
 before the prompt counts. On `yes`, unambientd writes the repo's policy (read-only on
 kv/data/agents/<service>/<name> for each [agent.access] entry) and creates a trust token through the
-token role agent-trust: TTL 8 h, metadata common_dir, manifest_sha256, unattended_max. Its own
-OpenBao token (policy unambientd, periodic) comes from the systemd credential unambient.bao-token.
+token role agent-trust: TTL 8 h, or the manifest's `trust_ttl` under [agent], at most 7 d; metadata
+common_dir, manifest_sha256, unattended_max. Its own OpenBao token (policy unambientd, periodic) comes from the systemd credential unambient.bao-token.
 
 An Import call (from `unambient import`, which reads the value from the operator's Secret Service, to migrate it)
 shows on the console who asked, the item, the value's length (never the value), whether it replaces a
@@ -83,7 +83,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 IFACE = "org.unambient.Trust"
 ROLE = "agent-trust"
-TRUST_TTL = "8h"
+TRUST_TTL = "8h"  # unless the manifest sets [agent] trust_ttl
+TRUST_TTL_MAX = "7d"
 UNATTENDED_MAX_DEFAULT = "7d"
 BACKUP_RECIPIENTS = "/etc/unambient/backup-recipients.txt"
 MAX_GET = 100
@@ -321,6 +322,17 @@ def grants(manifest: str) -> list[tuple[str, str, str]]:
     return out
 
 
+def trust_ttl(manifest: str) -> tuple[str, int]:
+    """How long an approval of this manifest lasts, as written and in seconds; InvalidManifest over TRUST_TTL_MAX."""
+    def seconds(text: str) -> int:
+        return int(text[:-1]) * {"h": 3600, "d": 86400}[text[-1]]
+    ttl = tomllib.loads(manifest).get("agent", {}).get("trust_ttl", TRUST_TTL)
+    if not isinstance(ttl, str) or not re.fullmatch(r"[1-9][0-9]{0,3}[hd]", ttl) or seconds(ttl) > seconds(TRUST_TTL_MAX):
+        raise TrustError("InvalidManifest", f"[agent] trust_ttl {ttl!r}: write hours or days, such as \"12h\" or \"3d\","
+                                            f" at most {TRUST_TTL_MAX}")
+    return ttl, seconds(ttl)
+
+
 def safe_part(part: str, where: str, error: str = "InvalidManifest") -> None:
     if not part or not SAFE_PART.match(part) or ".." in part:
         raise TrustError(error, f"{where}: unsafe service or name {part!r}")
@@ -512,12 +524,14 @@ def render_restore(req: dict[str, Any], plan: list[tuple[str, str]], code: str) 
 
 
 def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list[str],
-           entries: list[tuple[str, str, str]], unattended_max: str, first: bool) -> str:
+           entries: list[tuple[str, str, str]], unattended_max: str, ttl: tuple[str, int], first: bool) -> str:
     granted = "\n".join(f"  {s}/{n} ({m})" for s, n, m in entries) or "  (none)"
+    longer = f" (longer than the default {TRUST_TTL})" if ttl[1] > trust_ttl("")[1] else ""
+    trust = f"{BOLD}trust {ttl[0]}{longer}{RESET}" if longer else f"trust {ttl[0]}"
     return (f"{BOLD}unambient: trust request{RESET}\n\n"
             f"repo       {common_dir}\nmanifest   sha256 {sha[:16]}…\n"
             f"{who(req)}\n"
-            f"secrets granted to agent sessions there (trust {TRUST_TTL}, unattended up to {unattended_max}):\n"
+            f"secrets granted to agent sessions there ({trust}, unattended up to {unattended_max}):\n"
             f"{granted}\n\n"
             + ("first trust of this repo; the manifest:\n" if first else "changes since the last trusted manifest:\n")
             + ("\n".join(diff[:40]) or "  (none: same manifest)") + "\n\n"
@@ -541,6 +555,7 @@ class Broker:
         if not common_dir.startswith("/") or "\n" in common_dir:
             raise TrustError("InvalidManifest", "common_dir must be an absolute path")
         entries = grants(manifest)
+        ttl = trust_ttl(manifest)
         unattended_max = str(tomllib.loads(manifest).get("agent", {}).get("unattended_max", UNATTENDED_MAX_DEFAULT))
         sha = hashlib.sha256(manifest.encode()).hexdigest()
         prev = self.trusted_path(common_dir)
@@ -549,7 +564,8 @@ class Broker:
         code = code_words()
         send_code(code)
         with self.lock:
-            self.console.show(render(req, common_dir, sha, code, diff, entries, unattended_max, not prev.exists()))
+            self.console.show(render(req, common_dir, sha, code, diff, entries, unattended_max, ttl,
+                                     not prev.exists()))
             answer = self.console.ask("type yes to approve, anything else to refuse: ", self.timeout)
             if answer is None:
                 self.console.show("timed out: refused\n")
@@ -560,12 +576,12 @@ class Broker:
             name = policy_name(common_dir)
             self.bao.call("PUT", f"sys/policies/acl/{name}", {"policy": policy_hcl(entries)})
             tok = self.bao.call("POST", f"auth/token/create/{ROLE}", {
-                "policies": [name], "ttl": TRUST_TTL, "display_name": f"trust-{name}",
+                "policies": [name], "ttl": f"{ttl[1]}s", "display_name": f"trust-{name}",
                 "meta": {"common_dir": common_dir, "manifest_sha256": sha, "unattended_max": unattended_max}})
             prev.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             prev.write_text(manifest)
             self.console.show(f"approved: {common_dir}\nswitch back with Ctrl+Alt+F7\n")
-        return {"token": tok["auth"]["client_token"], "sha256": sha, "policy": name, "ttl": TRUST_TTL}
+        return {"token": tok["auth"]["client_token"], "sha256": sha, "policy": name, "ttl": ttl[0]}
 
 
     def granted_in(self, service: str, name: str) -> list[str]:
@@ -867,7 +883,7 @@ def write_policy(root: Bao) -> None:
     root.call("PUT", "sys/policies/acl/unambientd", {"policy": BROKER_POLICY})
     root.call("POST", f"auth/token/roles/{ROLE}", {
         "allowed_policies_glob": ["repo-*"], "disallowed_policies": ["root", "unambientd"], "orphan": True,
-        "renewable": False, "token_explicit_max_ttl": TRUST_TTL, "token_type": "service"})
+        "renewable": False, "token_explicit_max_ttl": TRUST_TTL_MAX, "token_type": "service"})
 
 
 def bootstrap(root: Bao) -> str:
