@@ -11,6 +11,7 @@ org.unambient.Trust):
     WhoAmI() -> uid, label, unit (the caller's workload identity)
     Get(token, items) -> ttl, items (each service, name, value or null), read with the caller's trust token
     GetForService(items) -> items (each service, name, value or null), for the system service that calls
+    RecogniseForService(since) -> generation, salt, multiplier, scrypt, items (each id, records), too_weak
     Revoke(token) -> revoked (the caller's trust token)
     errors: InvalidManifest, InvalidItem, InvalidToken, NotAService, Refused, Timeout, NoRecipients
 
@@ -31,6 +32,12 @@ mailer.service, the console shows it too, and the same `yes` lets that service r
 A GetForService call returns the items whose approved readers include the caller's service. The service is
 the one PID 1 started: it is read from the kernel (SO_PEERPIDFD, then the root-owned cgroup), so it holds
 no token, and no process outside its unit can pass for it. Each delivery is logged.
+
+A RecogniseForService call is for the one service that keeps secrets out of what leaves the machine: the unit
+named in unambient.toml ([recogniser] unit), which only root writes. No request can change it. It gets what it
+needs to recognise the items in a text, their stored old versions included, and never a value or a name
+(_recognise.py). Values that could be guessed from that are left out and counted in `too_weak`. `since`, the
+generation of an earlier answer, makes the answer empty when no item was written meanwhile.
 
 A Backup call needs no approval: it reads every item under kv/data/agents/ (latest version) and
 returns them as one JSON document age-encrypted to the recipients in UNAMBIENT_BACKUP_RECIPIENTS
@@ -80,6 +87,8 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from unambient import _recognise
 
 IFACE = "org.unambient.Trust"
 ROLE = "agent-trust"
@@ -542,11 +551,15 @@ def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list
 
 class Broker:
     def __init__(self, bao: Bao, console: Console, state: Path, timeout: float = ANSWER_TIMEOUT,
-                 recipients: Path = Path(BACKUP_RECIPIENTS)) -> None:
+                 recipients: Path = Path(BACKUP_RECIPIENTS), recogniser: str | None = None) -> None:
         self.bao, self.console, self.state, self.timeout = bao, console, state, timeout
-        self.recipients = recipients
+        self.recipients, self.recogniser = recipients, recogniser
         self.readers_path = state / "readers.json"
         self.lock = threading.Lock()  # one request on the console at a time
+        self.epoch, self.writes = secrets.token_hex(8), 0  # together: the generation of the items
+        self.salt, self.multiplier = secrets.token_bytes(16), secrets.randbits(64) | 1
+        self.described: dict[str, Any] = {}  # the last answer of recognise_for_service
+        self.describing = threading.Lock()  # seconds of scrypt: once per generation
 
     def trusted_path(self, common_dir: str) -> Path:
         return self.state / "trusted" / (policy_name(common_dir) + ".toml")
@@ -630,6 +643,59 @@ class Broker:
             out.append({"service": service, "name": name, "value": value})
         return {"items": out}
 
+    def write_item(self, path: str, data: dict[str, str]) -> dict[str, Any]:
+        """Store a new version. Every write of an item goes through here, so that generation() is right."""
+        try:
+            return self.bao.call("POST", f"kv/data/{path}", {"data": data})
+        finally:  # an error may come after the write
+            self.writes += 1
+
+    def generation(self) -> str:
+        """Changes with every write: unambientd is the only client that writes items."""
+        return f"{self.epoch}-{self.writes}"
+
+    def recognise_for_service(self, unit: str | None, since: Any = None) -> dict[str, Any]:
+        """What the configured recogniser needs to find the items in a text: no value, no name."""
+        if unit is None:
+            raise TrustError("NotAService", "only a process of a system service may ask")
+        if self.recogniser is None or unit != self.recogniser:
+            raise TrustError("Refused", f"{unit} is not the [recogniser] unit of unambient.toml")
+        with self.describing:
+            generation = self.generation()  # read first: a write during the loop makes the caller ask again
+            if since == generation:
+                return {"generation": generation, "items": None}
+            if self.described.get("generation") != generation:
+                self.described = {"generation": generation, **self.describe_items()}
+            return self.described
+
+    def describe_items(self) -> dict[str, Any]:
+        items, too_weak = [], 0
+        for path in self.kv_items():
+            versions = self.stored_versions(path)
+            if versions and not all(_recognise.parts(v) for v in versions[0]):
+                too_weak += 1
+            records = [r for value in dict.fromkeys(v for version in versions for v in version)
+                       for r in _recognise.describe(value, self.salt, self.multiplier)]
+            if records:
+                service, name = path.removeprefix("agents/").split("/", 1)
+                items.append({"id": _recognise.item_id(service, name), "records": records})
+        print(f"unambientd: {len(items)} items described to {self.recogniser}, {too_weak} too weak", file=sys.stderr,
+              flush=True)
+        return {"salt": self.salt.hex(), "multiplier": self.multiplier, "scrypt": _recognise.SCRYPT, "items": items,
+                "too_weak": too_weak}
+
+    def stored_versions(self, path: str) -> list[list[str]]:
+        """The texts of each version of an item that is neither deleted nor destroyed, the newest first."""
+        quoted, out = quote(path, safe="/"), []
+        numbers = self.bao.call("GET", f"kv/metadata/{quoted}")["data"]["versions"]
+        for number in sorted(map(int, numbers), reverse=True):
+            try:
+                data = self.bao.call("GET", f"kv/data/{quoted}?version={number}")["data"]["data"]
+            except NotFound:  # deleted or destroyed
+                continue
+            out.append([v for v in (data or {}).values() if isinstance(v, str)])
+        return out
+
     def import_item(self, service: str, name: str, value: Any, req: dict[str, Any], send_code: Any,
                     reader: Any = None) -> dict[str, Any]:
         safe_part(service, "service", "InvalidItem")
@@ -657,7 +723,7 @@ class Broker:
             if answer != "yes":
                 self.console.show("refused\n")
                 raise TrustError("Refused", "refused on the console")
-            out = self.bao.call("POST", f"kv/data/{path}", {"data": {"value": value}})
+            out = self.write_item(path, {"value": value})
             new = int(out["data"]["version"])
             if reader is not None:
                 self.add_reader(item, reader)
@@ -701,7 +767,7 @@ class Broker:
                 self.console.show("refused\n")
                 raise TrustError("Refused", "refused on the console")
             for path, data in todo:
-                self.bao.call("POST", f"kv/data/{path}", {"data": data})
+                self.write_item(path, data)
             self.console.show(f"restored: {len(todo)} written, {len(plan) - len(todo)} unchanged\n"
                               "switch back with Ctrl+Alt+F7\n")
         return {"written": len(todo), "unchanged": len(plan) - len(todo)}
@@ -801,6 +867,11 @@ def handle(conn: socket.socket, td: Broker) -> None:
                     reply({"parameters": td.get_for_service(peer_identity(conn)["service"], params.get("items"))})
                 except TrustError as e:
                     reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
+            elif method == f"{IFACE}.RecogniseForService":
+                try:
+                    reply({"parameters": td.recognise_for_service(peer_identity(conn)["service"], params.get("since"))})
+                except TrustError as e:
+                    reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
             elif method == f"{IFACE}.Backup":
                 try:
                     reply({"parameters": td.backup()})
@@ -893,6 +964,23 @@ def bootstrap(root: Bao) -> str:
     return str(tok["auth"]["client_token"])
 
 
+def read_recogniser(path: Path) -> str | None:
+    """The unit that may ask RecogniseForService, from unambient.toml; None, so nobody, when it is not valid."""
+    try:
+        unit = tomllib.loads(path.read_text()).get("recogniser", {}).get("unit")
+        if unit is None:
+            return None
+        if isinstance(unit, str) and re.fullmatch(SERVICE_NAME, unit):
+            return unit
+        problem = "unit is not the name of a system service, such as filter.service"
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError) as e:
+        problem = str(e)
+    print(f"unambientd: no recogniser: {path}: {problem}", file=sys.stderr, flush=True)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="unambientd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["serve", "policy", "bootstrap"])
@@ -916,7 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         fin, fout = sys.stdin, sys.stdout
     td = Broker(Bao(addr, token), Console(fin, fout), Path(os.environ.get("STATE_DIRECTORY", "/var/lib/unambient")),
-                recipients=Path(os.environ.get("UNAMBIENT_BACKUP_RECIPIENTS", BACKUP_RECIPIENTS)))
+                recipients=Path(os.environ.get("UNAMBIENT_BACKUP_RECIPIENTS", BACKUP_RECIPIENTS)),
+                recogniser=read_recogniser(Path(os.environ.get("UNAMBIENT_CONFIG", "/etc/unambient/unambient.toml"))))
     serve(td, os.environ.get("UNAMBIENT_SOCKET", "/run/unambient/trust.sock"))
     return 0
 

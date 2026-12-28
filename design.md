@@ -126,6 +126,8 @@ The broker maps a connection to its run: `SO_PEERPIDFD` → the pidfd's pid → 
 
 **System services.** A daemon with a user of its own (a mail or HTTP proxy) is identified the same way: its unit, `system.slice/<name>.service` with a root-owned cgroup, which only PID 1 can start. `unambient import SERVICE NAME --for <name>.service` stores an item and, on the same console approval, makes that unit a reader of it. `GetForService` then answers the unit with the current value, so the daemon keeps no copy and a rotated value needs no root. Approve only units that run nothing on behalf of the agents' uid: `cron.service`, for one, runs their jobs. Root withdraws a reader by editing `/var/lib/unambient/readers.json`.
 
+**A filter that must recognise every secret.** A service that keeps secrets out of outgoing requests needs to know them all, yet a service that can read them all is one bug away from losing them all. So it gets no value: `RecogniseForService` describes each item by salted scrypt hashes of the forms it may take, with a 40-bit anchor that makes the search fast (`_recognise.py`). Someone who takes over that service learns in effect 8 characters of each secret and can test guesses, which is useless against a generated value of 20 characters or more; others are not described. There is no console approval that could be given by mistake: root names the one unit in `unambient.toml`.
+
 ## Modes of use
 
 For each item, the strongest mode that works:

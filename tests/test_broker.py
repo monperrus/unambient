@@ -1,6 +1,8 @@
 """The broker against a real OpenBao dev server, with a pseudo-terminal as the console."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import secrets
@@ -512,3 +514,28 @@ def test_revoke_ends_the_token(rig: Rig) -> None:
         broker.Bao(rig.url, tok).call("GET", "auth/token/lookup-self")
     msg = cli.varlink_call("Revoke", {"token": tok}, lambda c: None, rig.sock)
     assert msg["error"] == "org.unambient.Trust.InvalidToken"
+
+
+def test_a_recogniser_is_told_of_every_stored_item(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    old, new = secrets.token_urlsafe(32) + "a1", secrets.token_urlsafe(32) + "b2"
+    monkeypatch.setattr(rig.td, "recogniser", "filter.service")
+    caller = {"service": "filter.service"}
+    monkeypatch.setattr(broker, "peer_identity", lambda conn: caller)
+
+    def ask(since: str | None = None) -> dict[str, Any]:
+        return cli.varlink_call("RecogniseForService", {"since": since}, lambda c: None, rig.sock)
+
+    first = ask()["parameters"]
+    rig.td.write_item("agents/filter-test/key", {"value": old})
+    rig.td.write_item("agents/filter-test/key", {"value": new})
+    second = ask(first["generation"])["parameters"]
+    ident = hashlib.sha256(b"filter-test/key").hexdigest()[:12]
+    records = next(i["records"] for i in second["items"] if i["id"] == ident)
+    salt = bytes.fromhex(second["salt"])
+    hashes = {r["hash"] for r in records}
+    for value in (old, new):
+        assert hashlib.scrypt(value.encode(), salt=salt, **second["scrypt"]).hex() in hashes
+        assert value not in json.dumps(second)
+    assert ask(second["generation"])["parameters"]["items"] is None
+    caller["service"] = "cron.service"
+    assert ask()["error"] == "org.unambient.Trust.Refused"

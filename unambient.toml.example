@@ -11,3 +11,7 @@ recipients = "/etc/unambient/backup-recipients.txt"
 
 [state]
 dir = "/var/lib/unambient"
+
+[recogniser]
+# unit = "hushproxy-matcher.service"  # may recognise the items in a text, without getting a value; default: nobody.
+                                      # Restart unambientd after a change.
