@@ -36,8 +36,9 @@ no token, and no process outside its unit can pass for it. Each delivery is logg
 A RecogniseForService call is for the one service that keeps secrets out of what leaves the machine: the unit
 named in unambient.toml ([recogniser] unit), which only root writes. No request can change it. It gets what it
 needs to recognise the items in a text, their stored old versions included, and never a value or a name
-(_recognise.py). Values that could be guessed from that are left out and counted in `too_weak`. `since`, the
-generation of an earlier answer, makes the answer empty when no item was written meanwhile.
+(_recognise.py). Values that could be guessed from that are left out and counted in `too_weak`; the
+journal names their items. `since`, the generation of an earlier answer, makes the answer empty when no
+item was written meanwhile.
 
 A Backup call needs no approval: it reads every item under kv/data/agents/ (latest version) and
 returns them as one JSON document age-encrypted to the recipients in UNAMBIENT_BACKUP_RECIPIENTS
@@ -669,20 +670,22 @@ class Broker:
             return self.described
 
     def describe_items(self) -> dict[str, Any]:
-        items, too_weak = [], 0
+        items: list[dict[str, Any]] = []
+        too_weak: list[str] = []
         for path in self.kv_items():
             versions = self.stored_versions(path)
             if versions and not all(_recognise.parts(v) for v in versions[0]):
-                too_weak += 1
+                too_weak.append(path.removeprefix("agents/"))
             records = [r for value in dict.fromkeys(v for version in versions for v in version)
                        for r in _recognise.describe(value, self.salt, self.multiplier)]
             if records:
                 service, name = path.removeprefix("agents/").split("/", 1)
                 items.append({"id": _recognise.item_id(service, name), "records": records})
-        print(f"unambientd: {len(items)} items described to {self.recogniser}, {too_weak} too weak", file=sys.stderr,
-              flush=True)
+        # the names are for the operator, who replaces these values: in the journal, not in the answer
+        print(f"unambientd: {len(items)} items described to {self.recogniser}, {len(too_weak)} too weak"
+              + "".join(f" {name!r}" for name in too_weak), file=sys.stderr, flush=True)
         return {"salt": self.salt.hex(), "multiplier": self.multiplier, "scrypt": _recognise.SCRYPT, "items": items,
-                "too_weak": too_weak}
+                "too_weak": len(too_weak)}
 
     def stored_versions(self, path: str) -> list[list[str]]:
         """The texts of each version of an item that is neither deleted nor destroyed, the newest first."""

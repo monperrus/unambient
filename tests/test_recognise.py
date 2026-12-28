@@ -88,11 +88,14 @@ def found(answer: dict[str, Any], value: str) -> list[str]:
     return [i["id"] for i in answer["items"] if find(value.encode(), i["records"], salt, answer["multiplier"])]
 
 
-def test_the_answer_covers_old_versions_and_holds_no_value_or_name(tmp_path: Path) -> None:
+def test_the_answer_covers_old_versions_and_holds_no_value_or_name(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     td = make(tmp_path, FakeBao(alpha=[OLD, None, KEY], feeble=["hunter2"]))
     answer = td.recognise_for_service(UNIT)
     assert found(answer, KEY) == found(answer, OLD) == [rec.item_id("svc", "alpha")]
     assert answer["too_weak"] == 1 and len(answer["items"]) == 1
+    journal = capsys.readouterr().err
+    assert journal.endswith("1 too weak 'svc/feeble'\n") and "hunter2" not in journal and "alpha" not in journal
     text = json.dumps(answer)
     for hidden in (KEY, OLD, "hunter2", "alpha", "feeble", "svc", hashlib.sha256(KEY.encode()).hexdigest()[:12]):
         assert hidden not in text
