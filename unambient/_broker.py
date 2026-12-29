@@ -18,8 +18,9 @@ org.unambient.Trust):
 A Trust call shows on the console who asked (pid, command line, terminal, and a red flag when the caller
 descends from an agent session), the repo, the diff from its last trusted manifest, the secrets
 granted, and a 4-word code that the caller also shows in the operator's terminal. Nothing typed
-before the prompt counts. On `yes`, unambientd writes the repo's policy (read-only on
-kv/data/agents/<service>/<name> for each [agent.access] entry) and creates a trust token through the
+before the prompt counts. A request without an answer 5 minutes after it was made, the wait behind other
+requests included, fails with Timeout and disappears from the console. On `yes`, unambientd writes the
+repo's policy (read-only on kv/data/agents/<service>/<name> for each [agent.access] entry) and creates a trust token through the
 token role agent-trust: TTL 8 h, or the manifest's `trust_ttl` under [agent], at most 7 d; metadata
 common_dir, manifest_sha256, unattended_max. Its own OpenBao token (policy unambientd, periodic) comes from the systemd credential unambient.bao-token.
 
@@ -75,6 +76,8 @@ import termios
 import threading
 import time
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import quote
@@ -100,7 +103,8 @@ BACKUP_RECIPIENTS = "/etc/unambient/backup-recipients.txt"
 MAX_GET = 100
 BACKUP_FORMAT = "unambient-backup/1"
 BACKUP_FORMATS_READ = (BACKUP_FORMAT, "secretd-backup/1")  # secretd-backup/1: the prototype's name, same layout
-ANSWER_TIMEOUT = 300
+ANSWER_TIMEOUT = 300  # seconds from the request, the wait for the console included
+SETTLE = 3  # seconds the console stays blank after a timeout, so that a late `yes` does not approve the next request
 RED, BOLD, RESET = "\033[1;31m", "\033[1m", "\033[0m"
 # A policy path is matched as a glob: `*` and `+` would widen a grant, quotes would break the HCL.
 SAFE_PART = re.compile(r"^[A-Za-z0-9@._:/ -]+$")
@@ -552,7 +556,9 @@ def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list
 
 class Broker:
     def __init__(self, bao: Bao, console: Console, state: Path, timeout: float = ANSWER_TIMEOUT,
-                 recipients: Path = Path(BACKUP_RECIPIENTS), recogniser: str | None = None) -> None:
+                 recipients: Path = Path(BACKUP_RECIPIENTS), recogniser: str | None = None,
+                 settle: float = SETTLE) -> None:
+        self.settle = settle
         self.bao, self.console, self.state, self.timeout = bao, console, state, timeout
         self.recipients, self.recogniser = recipients, recogniser
         self.readers_path = state / "readers.json"
@@ -561,6 +567,27 @@ class Broker:
         self.salt, self.multiplier = secrets.token_bytes(16), secrets.randbits(64) | 1
         self.described: dict[str, Any] = {}  # the last answer of recognise_for_service
         self.describing = threading.Lock()  # seconds of scrypt: once per generation
+
+    @contextmanager
+    def console_turn(self, deadline: float) -> Iterator[None]:
+        """Hold the console; Timeout when the requests before this one keep it past the deadline."""
+        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TrustError("Timeout", "no answer on the console")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    def confirm(self, verb: str, deadline: float) -> None:
+        """Return on `yes`; called with the console held and the request shown."""
+        answer = self.console.ask(f"type yes to {verb}, anything else to refuse: ", max(0, deadline - time.monotonic()))
+        if answer is None:
+            self.console.show("")
+            time.sleep(self.settle)
+            raise TrustError("Timeout", "no answer on the console")
+        if answer != "yes":
+            self.console.show("refused\n")
+            raise TrustError("Refused", "refused on the console")
 
     def trusted_path(self, common_dir: str) -> Path:
         return self.state / "trusted" / (policy_name(common_dir) + ".toml")
@@ -575,18 +602,12 @@ class Broker:
         prev = self.trusted_path(common_dir)
         diff = list(difflib.unified_diff(prev.read_text().splitlines() if prev.exists() else [],
                                          manifest.splitlines(), "trusted", "requested", lineterm="", n=1))
-        code = code_words()
+        code, deadline = code_words(), time.monotonic() + self.timeout
         send_code(code)
-        with self.lock:
+        with self.console_turn(deadline):
             self.console.show(render(req, common_dir, sha, code, diff, entries, unattended_max, ttl,
                                      not prev.exists()))
-            answer = self.console.ask("type yes to approve, anything else to refuse: ", self.timeout)
-            if answer is None:
-                self.console.show("timed out: refused\n")
-                raise TrustError("Timeout", "no answer on the console")
-            if answer != "yes":
-                self.console.show("refused\n")
-                raise TrustError("Refused", "refused on the console")
+            self.confirm("approve", deadline)
             name = policy_name(common_dir)
             self.bao.call("PUT", f"sys/policies/acl/{name}", {"policy": policy_hcl(entries)})
             tok = self.bao.call("POST", f"auth/token/create/{ROLE}", {
@@ -713,19 +734,13 @@ class Broker:
             version = int(self.bao.call("GET", f"kv/metadata/{path}")["data"]["current_version"])
         except NotFound:
             version = 0
-        code = code_words()
+        code, deadline = code_words(), time.monotonic() + self.timeout
         send_code(code)
-        with self.lock:
+        with self.console_turn(deadline):
             readers = self.readers().get(item, [])
             self.console.show(render_import(req, service, name, len(value), version, self.granted_in(service, name),
                                             code, readers, reader if reader not in readers else None))
-            answer = self.console.ask("type yes to import, anything else to refuse: ", self.timeout)
-            if answer is None:
-                self.console.show("timed out: refused\n")
-                raise TrustError("Timeout", "no answer on the console")
-            if answer != "yes":
-                self.console.show("refused\n")
-                raise TrustError("Refused", "refused on the console")
+            self.confirm("import", deadline)
             out = self.write_item(path, {"value": value})
             new = int(out["data"]["version"])
             if reader is not None:
@@ -758,17 +773,11 @@ class Broker:
             plan.append((f"{service}/{name}", state))
             if state != "unchanged":
                 todo.append((path, data))
-        code = code_words()
+        code, deadline = code_words(), time.monotonic() + self.timeout
         send_code(code)
-        with self.lock:
+        with self.console_turn(deadline):
             self.console.show(render_restore(req, plan, code))
-            answer = self.console.ask("type yes to restore, anything else to refuse: ", self.timeout)
-            if answer is None:
-                self.console.show("timed out: refused\n")
-                raise TrustError("Timeout", "no answer on the console")
-            if answer != "yes":
-                self.console.show("refused\n")
-                raise TrustError("Refused", "refused on the console")
+            self.confirm("restore", deadline)
             for path, data in todo:
                 self.write_item(path, data)
             self.console.show(f"restored: {len(todo)} written, {len(plan) - len(todo)} unchanged\n"

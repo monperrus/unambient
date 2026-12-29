@@ -90,7 +90,7 @@ Each component runs as its own user, and the users form trust zones:
     capabilities = ["read"]
   }
   ```
-- **Approval.** A manifest version takes effect only after the operator confirms it on tty12. The console shows who asked (pid, command line, terminal, a flag when the caller descends from an agent session), the repo, the diff from the last approved version, the items granted, and a four-word code that the requesting terminal also shows. Nothing typed before the prompt counts. The approval binds the manifest's sha256: a changed file needs a new approval.
+- **Approval.** A manifest version takes effect only after the operator confirms it on tty12. The console shows who asked (pid, command line, terminal, a flag when the caller descends from an agent session), the repo, the diff from the last approved version, the items granted, and a four-word code that the requesting terminal also shows. Nothing typed before the prompt counts. A request without an answer 5 minutes after it was made, the wait behind other requests included, times out and disappears from the console. The approval binds the manifest's sha256: a changed file needs a new approval.
 
   ```
   unambient: trust request
