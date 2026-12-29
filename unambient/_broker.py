@@ -20,7 +20,8 @@ descends from an agent session), the repo, the diff from its last trusted manife
 granted, and a 4-word code that the caller also shows in the operator's terminal. Nothing typed
 before the prompt counts. A request without an answer 5 minutes after it was made, the wait behind other
 requests included, fails with Timeout and disappears from the console. On `yes`, unambientd writes the
-repo's policy (read-only on kv/data/agents/<service>/<name> for each [agent.access] entry) and creates a trust token through the
+repo's policy (read-only on kv/data/agents/<service>/<name> for each [agent.access] entry of mode `value`;
+the agent cannot read the others) and creates a trust token through the
 token role agent-trust: TTL 8 h, or the manifest's `trust_ttl` under [agent], at most 7 d; metadata
 common_dir, manifest_sha256, unattended_max. Its own OpenBao token (policy unambientd, periodic) comes from the systemd credential unambient.bao-token.
 
@@ -368,7 +369,8 @@ def kv_path(service: str, name: str) -> str:
 
 
 def policy_hcl(entries: list[tuple[str, str, str]]) -> str:
-    lines = [f'path "kv/data/agents/{s}/{n}" {{\n  capabilities = ["read"]\n}}' for s, n, _ in entries]
+    """Read on the items of mode `value` only: the token is the agent's, which must not read the others."""
+    lines = [f'path "kv/data/agents/{s}/{n}" {{\n  capabilities = ["read"]\n}}' for s, n, m in entries if m == "value"]
     return "\n".join(lines) + "\n" if lines else "# no secret granted\n"
 
 
@@ -539,7 +541,8 @@ def render_restore(req: dict[str, Any], plan: list[tuple[str, str]], code: str) 
 
 def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list[str],
            entries: list[tuple[str, str, str]], unattended_max: str, ttl: tuple[str, int], first: bool) -> str:
-    granted = "\n".join(f"  {s}/{n} ({m})" for s, n, m in entries) or "  (none)"
+    granted = "\n".join(f"  {s}/{n} ({m})" if m == "value" else f"  {s}/{n} ({m or 'no mode'}: withheld from the agent)"
+                        for s, n, m in entries) or "  (none)"
     longer = f" (longer than the default {TRUST_TTL})" if ttl[1] > trust_ttl("")[1] else ""
     trust = f"{BOLD}trust {ttl[0]}{longer}{RESET}" if longer else f"trust {ttl[0]}"
     return (f"{BOLD}unambient: trust request{RESET}\n\n"
@@ -591,6 +594,14 @@ class Broker:
 
     def trusted_path(self, common_dir: str) -> Path:
         return self.state / "trusted" / (policy_name(common_dir) + ".toml")
+
+    def refresh_policies(self) -> None:
+        """Rewrite the policy of each trusted manifest, so that a change of policy_hcl() reaches tokens already out."""
+        for p in sorted((self.state / "trusted").glob("*.toml")):
+            try:
+                self.bao.call("PUT", f"sys/policies/acl/{p.stem}", {"policy": policy_hcl(grants(p.read_text()))})
+            except (TrustError, RuntimeError, OSError) as e:
+                print(f"unambientd: policy {p.stem} not refreshed: {e}", file=sys.stderr, flush=True)
 
     def trust(self, common_dir: str, manifest: str, req: dict[str, Any], send_code: Any) -> dict[str, Any]:
         if not common_dir.startswith("/") or "\n" in common_dir:
@@ -1018,6 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
     td = Broker(Bao(addr, token), Console(fin, fout), Path(os.environ.get("STATE_DIRECTORY", "/var/lib/unambient")),
                 recipients=Path(os.environ.get("UNAMBIENT_BACKUP_RECIPIENTS", BACKUP_RECIPIENTS)),
                 recogniser=read_recogniser(Path(os.environ.get("UNAMBIENT_CONFIG", "/etc/unambient/unambient.toml"))))
+    td.refresh_policies()
     serve(td, os.environ.get("UNAMBIENT_SOCKET", "/run/unambient/trust.sock"))
     return 0
 

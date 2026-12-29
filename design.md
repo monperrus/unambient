@@ -80,12 +80,9 @@ Each component runs as its own user, and the users form trust zones:
 
   A repo that grants nothing needs no manifest: its runs get no secret.
 
-- **Store policy.** On approval, unambientd writes the repo's OpenBao policy, read-only on each granted item and nothing else. For the first manifest above:
+- **Store policy.** On approval, unambientd writes the repo's OpenBao policy, read-only on each granted item of mode `value` and nothing else: an item of mode `proxy` or `exec` is withheld from the agent. For the first manifest above:
 
   ```hcl
-  path "kv/data/agents/api.x.com/bearer" {
-    capabilities = ["read"]
-  }
   path "kv/data/agents/semanticscholar/key" {
     capabilities = ["read"]
   }
@@ -101,7 +98,7 @@ Each component runs as its own user, and the users form trust zones:
              /usr/bin/python3 -I /usr/local/bin/unambient trust
   no agent session among the requester's parents
   secrets granted to agent sessions there (trust 8h, unattended up to 2d):
-    api.x.com/bearer (proxy)
+    api.x.com/bearer (proxy: withheld from the agent)
     semanticscholar/key (value)
 
   changes since the last trusted manifest:

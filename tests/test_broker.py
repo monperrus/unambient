@@ -539,3 +539,35 @@ def test_a_recogniser_is_told_of_every_stored_item(rig: Rig, monkeypatch: pytest
     assert ask(second["generation"])["parameters"]["items"] is None
     caller["service"] = "cron.service"
     assert ask()["error"] == "org.unambient.Trust.Refused"
+
+
+HIDDEN = """
+[agent.access."svc/beta"]
+service = "svc"
+name = "beta"
+"""
+
+
+@pytest.mark.parametrize("mode", ['mode = "proxy"', 'mode = "exec"', 'mode = "Value"', ""])
+def test_policy_grants_only_items_of_mode_value(mode: str) -> None:
+    hcl = broker.policy_hcl(broker.grants(MANIFEST + HIDDEN + mode + "\n"))
+    assert "svc/alpha" in hcl and "svc/beta" not in hcl
+
+
+def test_a_proxy_item_is_withheld_and_a_restart_withdraws_it_from_tokens_already_out(rig: Rig) -> None:
+    t, res = rig.ask(MANIFEST + HIDDEN + 'mode = "proxy"\n', "/home/x/modes/.git")
+    screen = rig.screen_until("type yes")
+    rig.type("yes\n")
+    t.join(10)
+    assert "svc/beta (proxy: withheld from the agent)" in screen
+    out = res["msg"]["parameters"]
+    items = [{"service": "svc", "name": n} for n in ("alpha", "beta")]
+
+    def values() -> list[Any]:
+        return [i["value"] for i in rig.td.get(out["token"], items)["items"]]
+    assert values() == ["dummy-alpha", None]
+    old = "".join(f'path "kv/data/agents/svc/{n}" {{ capabilities = ["read"] }}\n' for n in ("alpha", "beta"))
+    rig.td.bao.call("PUT", f"sys/policies/acl/{out['policy']}", {"policy": old})  # as written before modes counted
+    assert values() == ["dummy-alpha", "dummy-beta"]
+    rig.td.refresh_policies()
+    assert values() == ["dummy-alpha", None]
