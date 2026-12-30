@@ -94,6 +94,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from unambient import _recognise
+from unambient._trusted_screen import ConsoleLike, TrustedScreenConsole
 
 IFACE = "org.unambient.Trust"
 ROLE = "agent-trust"
@@ -558,7 +559,7 @@ def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list
 # ---------------------------------------------------------------- the service
 
 class Broker:
-    def __init__(self, bao: Bao, console: Console, state: Path, timeout: float = ANSWER_TIMEOUT,
+    def __init__(self, bao: Bao, console: ConsoleLike, state: Path, timeout: float = ANSWER_TIMEOUT,
                  recipients: Path = Path(BACKUP_RECIPIENTS), recogniser: str | None = None,
                  settle: float = SETTLE) -> None:
         self.settle = settle
@@ -1008,6 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="unambientd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["serve", "policy", "bootstrap"])
     ap.add_argument("--console", help="serve: a terminal device instead of stdin/stdout")
+    ap.add_argument("--approve-socket", help="serve: ask on hardware-sudo's trusted screen (a touch approves), not a terminal")
     args = ap.parse_args(argv)
     addr = os.environ.get("BAO_ADDR", "unix:///run/openbao/openbao.sock")
     if args.command == "policy":
@@ -1021,12 +1023,16 @@ def main(argv: list[str] | None = None) -> int:
         write_policy(Bao(addr, token))
     except RuntimeError as e:  # a policy from before the broker could rewrite it: the next install does
         print(f"unambientd: could not update its own policy: {e}", file=sys.stderr)
-    if args.console:
+    console: ConsoleLike
+    if args.approve_socket:
+        console = TrustedScreenConsole(args.approve_socket)
+    elif args.console:
         fin: TextIO = open(args.console, encoding="utf-8")  # noqa: SIM115 - lives as long as the daemon
         fout: TextIO = open(args.console, "w", encoding="utf-8")  # noqa: SIM115
+        console = Console(fin, fout)
     else:
-        fin, fout = sys.stdin, sys.stdout
-    td = Broker(Bao(addr, token), Console(fin, fout), Path(os.environ.get("STATE_DIRECTORY", "/var/lib/unambient")),
+        console = Console(sys.stdin, sys.stdout)
+    td = Broker(Bao(addr, token), console, Path(os.environ.get("STATE_DIRECTORY", "/var/lib/unambient")),
                 recipients=Path(os.environ.get("UNAMBIENT_BACKUP_RECIPIENTS", BACKUP_RECIPIENTS)),
                 recogniser=read_recogniser(Path(os.environ.get("UNAMBIENT_CONFIG", "/etc/unambient/unambient.toml"))))
     td.refresh_policies()
