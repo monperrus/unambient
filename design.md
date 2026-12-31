@@ -87,7 +87,7 @@ Each component runs as its own user, and the users form trust zones:
     capabilities = ["read"]
   }
   ```
-- **Approval.** A manifest version takes effect only after the operator confirms it on tty12. The console shows who asked (pid, command line, terminal, a flag when the caller descends from an agent session), the repo, the diff from the last approved version, the items granted, and a four-word code that the requesting terminal also shows. Nothing typed before the prompt counts. A request without an answer 5 minutes after it was made, the wait behind other requests included, times out and disappears from the console. The approval binds the manifest's sha256: a changed file needs a new approval.
+- **Approval.** A manifest version takes effect only after the operator confirms it on tty12. The console shows who asked (pid, command line, terminal, a flag when the caller descends from an agent session), the repo, the changes of what is granted since the last approved version (everything the first time, or when the operator types `a`), and a four-word code that the requesting terminal also shows. The changes are those of the parsed manifest: comments and the texts `reason` and `evidence` grant nothing and are left out. Nothing typed before the prompt counts. A request without an answer 5 minutes after it was made, the wait behind other requests included, times out and disappears from the console. The approval binds the manifest's sha256: a changed file needs a new approval.
 
   ```
   unambient: trust request
@@ -97,17 +97,15 @@ Each component runs as its own user, and the users form trust zones:
   requester  pid 41822, terminal pts/3
              /usr/bin/python3 -I /usr/local/bin/unambient trust
   no agent session among the requester's parents
-  secrets granted to agent sessions there (trust 8h, unattended up to 2d):
-    api.x.com/bearer (proxy: withheld from the agent)
-    semanticscholar/key (value)
+  trust 8h, unattended up to 2d
 
-  changes since the last trusted manifest:
-  +[agent.access."api.x.com/bearer"]
-  …
+  what changed since you approved it on 2026-12-30 09:12:
+    + secret api.x.com/bearer (proxy: withheld from the agent)
+    ~ secret semanticscholar/key (proxy: withheld from the agent) -> semanticscholar/key (value)
 
   code: amber violin walnut heron  (must match the code in your terminal)
 
-  type yes to approve, anything else to refuse:
+  type yes to approve, a to see all, anything else to refuse:
   ```
 - **Per-operation approval.** Irreversible operations (moving money, signing, decrypting an archive) need a confirmation each time, and the console shows what is being done.
 - **Writing an item.** A value enters through unambientd: the console shows who asks, the item, the value's length (never the value), whether it replaces a stored version and which approved manifests grant it, the system services that may read it, and on `yes` unambientd writes it to `kv/agents/<service>/<name>`.

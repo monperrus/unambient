@@ -16,8 +16,8 @@ org.unambient.Trust):
     errors: InvalidManifest, InvalidItem, InvalidToken, NotAService, Refused, Timeout, NoRecipients
 
 A Trust call shows on the console who asked (pid, command line, terminal, and a red flag when the caller
-descends from an agent session), the repo, the diff from its last trusted manifest, the secrets
-granted, and a 4-word code that the caller also shows in the operator's terminal. Nothing typed
+descends from an agent session), the repo, what it grants that its last trusted manifest did not and the
+reverse (all of it the first time, or on `a`), and a 4-word code that the caller also shows in the operator's terminal. Nothing typed
 before the prompt counts. A request without an answer 5 minutes after it was made, the wait behind other
 requests included, fails with Timeout and disappears from the console. On `yes`, unambientd writes the
 repo's policy (read-only on kv/data/agents/<service>/<name> for each [agent.access] entry of mode `value`;
@@ -61,7 +61,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import difflib
 import hashlib
 import hmac
 import http.client
@@ -338,6 +337,68 @@ def grants(manifest: str) -> list[tuple[str, str, str]]:
     return out
 
 
+NOTES = ("reason", "evidence")  # texts for the reader, which grant nothing
+
+
+def _tables(doc: dict[str, Any], path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], dict[str, Any]]]:
+    """Each table of a manifest, with its own keys only."""
+    own = {k: v for k, v in doc.items() if not isinstance(v, dict)}
+    if path and (own or not doc):
+        yield path, own
+    for key, value in doc.items():
+        if isinstance(value, dict):
+            yield from _tables(value, (*path, key))
+
+
+def _secret(table: dict[str, Any]) -> str:
+    mode = table.get("mode", "")
+    return f"{table.get('service')}/{table.get('name')} ({mode if mode == 'value' else f'{mode or 'no mode'}: withheld from the agent'})"
+
+
+def manifest_changes(old: str, new: str) -> list[str]:
+    """What a manifest grants or says that another did not, and the reverse, a line each.
+
+    It compares all keys, known here or not: other tools act on the same approval. Comments and NOTES grant
+    nothing, so they are only counted. Values are JSON, in ASCII: no text of the manifest can move the cursor."""
+    def text(value: Any) -> str:
+        return json.dumps(value, default=str)
+    before, after = dict(_tables(tomllib.loads(old))), dict(_tables(tomllib.loads(new)))
+    lines, notes = [], 0
+    for path in sorted({*before, *after}):
+        a, b = before.get(path), after.get(path)
+        if a == b:
+            continue
+        x, y, mark = a or {}, b or {}, "+" if a is None else "-" if b is None else "~"
+        head = "[" + ".".join(p if re.fullmatch(r"[A-Za-z0-9_-]+", p) else text(p) for p in path) + "]"
+        skip: tuple[str, ...] = NOTES
+        if path[:2] == ("agent", "access"):
+            skip = (*NOTES, "service", "name", "mode")
+            names = [_secret(t).encode("ascii", "backslashreplace").decode() for t in (a, b) if t is not None]
+            head = "secret " + " -> ".join(dict.fromkeys(names))
+        found = []
+        for key in sorted({*x, *y} - set(skip)) if b is not None else []:
+            p, q = x.get(key), y.get(key)
+            if p == q:
+                continue
+            name = key if key.isascii() and key.isprintable() else text(key)
+            if isinstance(p, list) and isinstance(q, list):
+                found += [f"      + {name}: {text(v)}" for v in q if v not in p]
+                found += [f"      - {name}: {text(v)}" for v in p if v not in q]
+            elif p is None:
+                found.append(f"      + {name} = {text(q)}")
+            elif q is None:
+                found.append(f"      - {name} = {text(p)}")
+            else:
+                found.append(f"      ~ {name}: {text(p)} -> {text(q)}")
+        if mark != "~" or found or " -> " in head:
+            lines += [f"  {mark} {head}", *found]
+        if mark == "~":
+            notes += sum(x.get(k) != y.get(k) for k in NOTES)
+    if notes:
+        lines.append(f"  ({notes} explanations changed: they grant nothing)")
+    return lines
+
+
 def trust_ttl(manifest: str) -> tuple[str, int]:
     """How long an approval of this manifest lasts, as written and in seconds; InvalidManifest over TRUST_TTL_MAX."""
     def seconds(text: str) -> int:
@@ -540,19 +601,18 @@ def render_restore(req: dict[str, Any], plan: list[tuple[str, str]], code: str) 
             f"{lines}\n{who(req)}\ncode: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
 
 
-def render(req: dict[str, Any], common_dir: str, sha: str, code: str, diff: list[str],
-           entries: list[tuple[str, str, str]], unattended_max: str, ttl: tuple[str, int], first: bool) -> str:
-    granted = "\n".join(f"  {s}/{n} ({m})" if m == "value" else f"  {s}/{n} ({m or 'no mode'}: withheld from the agent)"
-                        for s, n, m in entries) or "  (none)"
+def render(req: dict[str, Any], common_dir: str, sha: str, code: str, changes: list[str],
+           unattended_max: str, ttl: tuple[str, int], since: str | None) -> str:
+    """`changes` since the approval at `since`, or the whole manifest as changes when that is None."""
     longer = f" (longer than the default {TRUST_TTL})" if ttl[1] > trust_ttl("")[1] else ""
     trust = f"{BOLD}trust {ttl[0]}{longer}{RESET}" if longer else f"trust {ttl[0]}"
+    title = ("first trust of this repo; all it asks for:" if since is None
+             else f"what changed since you approved it on {since}:")
     return (f"{BOLD}unambient: trust request{RESET}\n\n"
             f"repo       {common_dir}\nmanifest   sha256 {sha[:16]}…\n"
             f"{who(req)}\n"
-            f"secrets granted to agent sessions there ({trust}, unattended up to {unattended_max}):\n"
-            f"{granted}\n\n"
-            + ("first trust of this repo; the manifest:\n" if first else "changes since the last trusted manifest:\n")
-            + ("\n".join(diff[:40]) or "  (none: same manifest)") + "\n\n"
+            f"{trust}, unattended up to {unattended_max}\n\n"
+            f"{title}\n" + ("\n".join(changes) or "  NOTHING NEW") + "\n\n"
             f"code: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
 
 
@@ -582,9 +642,13 @@ class Broker:
         finally:
             self.lock.release()
 
-    def confirm(self, verb: str, deadline: float) -> None:
-        """Return on `yes`; called with the console held and the request shown."""
-        answer = self.console.ask(f"type yes to {verb}, anything else to refuse: ", max(0, deadline - time.monotonic()))
+    def confirm(self, verb: str, deadline: float, whole: str | None = None) -> None:
+        """Return on `yes`; called with the console held and the request shown. `a` shows `whole`, if any."""
+        question = f"type yes to {verb}, {'a to see all, ' if whole else ''}anything else to refuse: "
+        answer = self.console.ask(question, max(0, deadline - time.monotonic()))
+        if whole and answer == "a":
+            self.console.show(whole)
+            return self.confirm(verb, deadline)
         if answer is None:
             self.console.show("")
             time.sleep(self.settle)
@@ -612,14 +676,20 @@ class Broker:
         unattended_max = str(tomllib.loads(manifest).get("agent", {}).get("unattended_max", UNATTENDED_MAX_DEFAULT))
         sha = hashlib.sha256(manifest.encode()).hexdigest()
         prev = self.trusted_path(common_dir)
-        diff = list(difflib.unified_diff(prev.read_text().splitlines() if prev.exists() else [],
-                                         manifest.splitlines(), "trusted", "requested", lineterm="", n=1))
+        old, since = "", None
+        if prev.exists():
+            old, since = prev.read_text(), time.strftime("%Y-%m-%d %H:%M", time.localtime(prev.stat().st_mtime))
         code, deadline = code_words(), time.monotonic() + self.timeout
         send_code(code)
         with self.console_turn(deadline):
-            self.console.show(render(req, common_dir, sha, code, diff, entries, unattended_max, ttl,
-                                     not prev.exists()))
-            self.confirm("approve", deadline)
+            whole = render(req, common_dir, sha, code, manifest_changes("", manifest), unattended_max, ttl, None)
+            if since is None:
+                self.console.show(whole)
+                self.confirm("approve", deadline)
+            else:
+                self.console.show(render(req, common_dir, sha, code, manifest_changes(old, manifest),
+                                         unattended_max, ttl, since))
+                self.confirm("approve", deadline, whole.replace("first trust of this repo; all", "all"))
             name = policy_name(common_dir)
             self.bao.call("PUT", f"sys/policies/acl/{name}", {"policy": policy_hcl(entries)})
             tok = self.bao.call("POST", f"auth/token/create/{ROLE}", {

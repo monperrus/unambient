@@ -56,8 +56,8 @@ REQ = {"pid": 4242, "tty": "pts/3", "cmdline": "unambient trust /srv/app", "agen
 
 def request_texts() -> tuple[str, str]:
     """The exact text unambientd would show for a trust and an import, from the real render functions."""
-    trust = render(REQ, "/srv/app", "a" * 64, code_words(), ["+++ requested", "+smtp-pass"],
-                   [("mailer", "smtp-pass", "value")], "0", trust_ttl(""), first=True)
+    trust = render(REQ, "/srv/app", "a" * 64, code_words(), ["  + secret mailer/smtp-pass (value)"],
+                   "0", trust_ttl(""), since=None)
     imp = render_import({**REQ, "cmdline": "unambient import mailer/smtp-pass"}, "mailer", "smtp-pass",
                         length=42, version=0, granted_in=["app"], code=code_words())
     return trust, imp

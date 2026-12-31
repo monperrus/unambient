@@ -142,6 +142,72 @@ def test_a_manifest_may_ask_for_a_longer_trust_and_the_console_says_so(rig: Rig)
     assert out["ttl"] == "7d" and 7 * 86400 - 60 < ttl <= 7 * 86400
 
 
+OLD = """
+# a comment
+[agent.access."svc/alpha"]
+service = "svc"
+name = "alpha"
+mode = "proxy"
+reason = "old"
+[agent.access."svc/gone"]
+service = "svc"
+name = "gone"
+mode = "value"
+[agent.access."svc/same"]
+service = "svc"
+name = "same"
+mode = "value"
+[agent.mail."me@x.org"]
+scopes = ["read", "send"]
+rate = 1
+"""
+
+
+def test_only_the_changes_of_what_is_granted_are_listed() -> None:
+    new = (OLD.replace('"proxy"\nreason = "old"', '"value"\nreason = "new"').replace('"send"', '"delete"')
+           .replace("rate = 1", "rate = 2\nto = 'a\u202eb'").replace("svc/gone", "svc/beta").replace('"gone"', '"beta"'))
+    assert broker.manifest_changes(OLD, new) == [
+        "  ~ secret svc/alpha (proxy: withheld from the agent) -> svc/alpha (value)",
+        "  + secret svc/beta (value)",
+        "  - secret svc/gone (value)",
+        '  ~ [agent.mail."me@x.org"]',
+        "      ~ rate: 1 -> 2",
+        '      + scopes: "delete"',
+        '      - scopes: "send"',
+        '      + to = "a\\u202eb"',
+        "  (1 explanations changed: they grant nothing)",
+    ]
+    assert broker.manifest_changes(OLD, OLD.replace("# a comment", "# another")) == []
+    assert "  + secret svc/same (value)" in broker.manifest_changes("", OLD)
+
+
+def test_a_key_that_nobody_here_knows_is_listed_too() -> None:
+    assert broker.manifest_changes(OLD, OLD + "[agent]\nnew_power = true\n") == ["  + [agent]", "      + new_power = true"]
+    escape = '[agent."x\\u001b[2J"]\n"k\\u001b" = "v\\u001b"\n'
+    shown = broker.manifest_changes("", escape)
+    assert len(shown) == 2 and all(line.isascii() and line.isprintable() for line in shown)
+
+
+def test_the_second_approval_shows_the_changes_and_a_shows_all(rig: Rig) -> None:
+    where = "/home/x/again/.git"
+    t, _ = rig.ask(MANIFEST, where)
+    rig.screen_until("type yes")
+    rig.type("yes\n")
+    t.join(10)
+    rig.screen_until("approved: ")
+    rig.seen = ""
+    t, res = rig.ask(MANIFEST + "\n# a comment\n", where)
+    screen = rig.screen_until("type yes to approve, a to see all")
+    assert "NOTHING NEW" in screen and "svc/alpha" not in screen and "first trust" not in screen
+    rig.seen = ""
+    rig.type("a\n")
+    screen = rig.screen_until("type yes to approve, anything")
+    assert "svc/alpha (value)" in screen and "first trust" not in screen
+    rig.type("yes\n")
+    t.join(10)
+    assert "token" in res["msg"]["parameters"]
+
+
 @pytest.mark.parametrize("ttl", ['"8d"', '"169h"', '"0h"', '"-1h"', '"7 days"', '"1d\\n"', '"\u0667d"', "7", "true"])
 def test_a_trust_ttl_over_7_days_or_malformed_is_refused_before_the_console(rig: Rig, ttl: str) -> None:
     t, res = rig.ask(MANIFEST + f"\n[agent]\ntrust_ttl = {ttl}\n")
@@ -185,7 +251,7 @@ def test_second_request_shows_the_diff_and_an_agent_flag(rig: Rig, monkeypatch: 
     screen = rig.screen_until("type yes")
     rig.type("no\n")
     t.join(10)
-    assert '-mode = "value"' in screen and '+mode = "proxy"' in screen
+    assert "~ secret svc/alpha (value) -> svc/alpha (proxy: withheld from the agent)" in screen
     assert "REQUEST FROM AN AGENT SESSION: claude[42]" in screen
 
 
