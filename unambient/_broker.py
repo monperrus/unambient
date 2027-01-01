@@ -8,12 +8,13 @@ org.unambient.Trust):
     Import(service, name, value[, reader]) -> code (first reply, with "more"), then version
     Backup() -> backup (base64 of an age file), items, recipients
     Restore(items) -> code (first reply, with "more"), then written, unchanged
+    Approved(common_dir) -> manifest, sha256, approved_at, job_ends: the approved text, for the uid that had it approved
     WhoAmI() -> uid, label, unit (the caller's workload identity)
     Get(token, items) -> ttl, items (each service, name, value or null), read with the caller's trust token
     GetForService(items) -> items (each service, name, value or null), for the system service that calls
     RecogniseForService(since) -> generation, salt, multiplier, scrypt, items (each id, records), too_weak
     Revoke(token) -> revoked (the caller's trust token)
-    errors: InvalidManifest, InvalidItem, InvalidToken, NotAService, Refused, Timeout, NoRecipients
+    errors: NotApproved, InvalidManifest, InvalidItem, InvalidToken, NotAService, Refused, Timeout, NoRecipients
 
 A Trust call shows on the console who asked (pid, command line, terminal, and a red flag when the caller
 descends from an agent session), the repo, what it grants that its last trusted manifest did not and the
@@ -24,6 +25,11 @@ repo's policy (read-only on kv/data/agents/<service>/<name> for each [agent.acce
 the agent cannot read the others) and creates a trust token through the
 token role agent-trust: TTL 8 h, or the manifest's `trust_ttl` under [agent], at most 7 d; metadata
 common_dir, manifest_sha256, unattended_max. Its own OpenBao token (policy unambientd, periodic) comes from the systemd credential unambient.bao-token.
+
+An Approved call needs no approval. It gives the text that was approved, whatever the file says now, so that the tool that
+starts a job or a session applies that one. Only the uid that had it approved gets it. unambientd checks [agent.job] and
+[agent.network] (_permissions.py) but enforces neither: `job_ends` says when the approval of each job ends, which has
+nothing to do with the time a trust token lasts.
 
 An Import call (from `unambient import`, which reads the value from the operator's Secret Service, to migrate it)
 shows on the console who asked, the item, the value's length (never the value), whether it replaces a
@@ -66,6 +72,7 @@ import hmac
 import http.client
 import json
 import os
+import pwd
 import re
 import secrets
 import select
@@ -92,7 +99,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from unambient import _recognise
+from unambient import _permissions, _recognise
 from unambient._trusted_screen import ConsoleLike, TrustedScreenConsole
 
 IFACE = "org.unambient.Trust"
@@ -410,6 +417,26 @@ def trust_ttl(manifest: str) -> tuple[str, int]:
     return ttl, seconds(ttl)
 
 
+def home_of(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_dir
+    except KeyError:
+        return "/nonexistent"
+
+
+def job_entries(manifest: str, uid: int) -> dict[str, dict[str, Any]]:
+    try:
+        return _permissions.jobs(manifest, home_of(uid))
+    except ValueError as e:
+        raise TrustError("InvalidManifest", str(e)) from e
+
+
+def job_lines(found: dict[str, dict[str, Any]], now: float) -> str:
+    """Each job with the end of its approval, which a new approval moves, so they are shown even when nothing else changed."""
+    return "".join(f"  job {name}: until {end[:10]}{f', {RED}ANY HOST{RESET}' if '*' in found[name].get('hosts', []) else ''}\n"
+                   for name, end in _permissions.ends(found, now).items())
+
+
 def safe_part(part: str, where: str, error: str = "InvalidManifest") -> None:
     if not part or not SAFE_PART.match(part) or ".." in part:
         raise TrustError(error, f"{where}: unsafe service or name {part!r}")
@@ -602,7 +629,7 @@ def render_restore(req: dict[str, Any], plan: list[tuple[str, str]], code: str) 
 
 
 def render(req: dict[str, Any], common_dir: str, sha: str, code: str, changes: list[str],
-           unattended_max: str, ttl: tuple[str, int], since: str | None) -> str:
+           unattended_max: str, ttl: tuple[str, int], since: str | None, jobs: str = "") -> str:
     """`changes` since the approval at `since`, or the whole manifest as changes when that is None."""
     longer = f" (longer than the default {TRUST_TTL})" if ttl[1] > trust_ttl("")[1] else ""
     trust = f"{BOLD}trust {ttl[0]}{longer}{RESET}" if longer else f"trust {ttl[0]}"
@@ -613,6 +640,7 @@ def render(req: dict[str, Any], common_dir: str, sha: str, code: str, changes: l
             f"{who(req)}\n"
             f"{trust}, unattended up to {unattended_max}\n\n"
             f"{title}\n" + ("\n".join(changes) or "  NOTHING NEW") + "\n\n"
+            + (f"scheduled jobs, if you approve:\n{jobs}\n" if jobs else "") +
             f"code: {BOLD}{code}{RESET}  (must match the code in your terminal)\n\n")
 
 
@@ -660,6 +688,26 @@ class Broker:
     def trusted_path(self, common_dir: str) -> Path:
         return self.state / "trusted" / (policy_name(common_dir) + ".toml")
 
+    def approval(self, common_dir: str) -> dict[str, Any]:
+        """Who had the stored manifest approved, and when; empty when unknown, as for approvals older than this record."""
+        try:
+            record = json.loads(self.trusted_path(common_dir).with_suffix(".json").read_text())
+            text = self.trusted_path(common_dir).read_bytes()
+        except FileNotFoundError:
+            return {}
+        return record if record["sha256"] == hashlib.sha256(text).hexdigest() else {}  # a crash between the two writes
+
+    def approved(self, common_dir: Any, uid: int) -> dict[str, Any]:
+        record = self.approval(common_dir) if isinstance(common_dir, str) else {}
+        if record.get("uid") != uid:
+            raise TrustError("NotApproved", "this user has no approved manifest for this repository: run `unambient trust` there")
+        manifest = self.trusted_path(common_dir).read_bytes().decode()
+        if hashlib.sha256(manifest.encode()).hexdigest() != record["sha256"]:
+            raise TrustError("NotApproved", "the manifest is being approved again: ask again")
+        return {"manifest": manifest, "sha256": record["sha256"],
+                "approved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(record["approved_at"])),
+                "job_ends": _permissions.ends(job_entries(manifest, uid), record["approved_at"])}
+
     def refresh_policies(self) -> None:
         """Rewrite the policy of each trusted manifest, so that a change of policy_hcl() reaches tokens already out."""
         for p in sorted((self.state / "trusted").glob("*.toml")):
@@ -668,11 +716,12 @@ class Broker:
             except (TrustError, RuntimeError, OSError) as e:
                 print(f"unambientd: policy {p.stem} not refreshed: {e}", file=sys.stderr, flush=True)
 
-    def trust(self, common_dir: str, manifest: str, req: dict[str, Any], send_code: Any) -> dict[str, Any]:
+    def trust(self, common_dir: str, manifest: str, req: dict[str, Any], send_code: Any, uid: int) -> dict[str, Any]:
         if not common_dir.startswith("/") or "\n" in common_dir:
             raise TrustError("InvalidManifest", "common_dir must be an absolute path")
         entries = grants(manifest)
         ttl = trust_ttl(manifest)
+        jobs = job_entries(manifest, uid)
         unattended_max = str(tomllib.loads(manifest).get("agent", {}).get("unattended_max", UNATTENDED_MAX_DEFAULT))
         sha = hashlib.sha256(manifest.encode()).hexdigest()
         prev = self.trusted_path(common_dir)
@@ -682,13 +731,17 @@ class Broker:
         code, deadline = code_words(), time.monotonic() + self.timeout
         send_code(code)
         with self.console_turn(deadline):
-            whole = render(req, common_dir, sha, code, manifest_changes("", manifest), unattended_max, ttl, None)
+            shown = job_lines(jobs, time.time())
+            owner = self.approval(common_dir).get("uid", uid)
+            if owner != uid:
+                shown += f"{RED}OTHER USER: uid {uid} asks, the approval was of uid {owner}{RESET}\n"
+            whole = render(req, common_dir, sha, code, manifest_changes("", manifest), unattended_max, ttl, None, shown)
             if since is None:
                 self.console.show(whole)
                 self.confirm("approve", deadline)
             else:
                 self.console.show(render(req, common_dir, sha, code, manifest_changes(old, manifest),
-                                         unattended_max, ttl, since))
+                                         unattended_max, ttl, since, shown))
                 self.confirm("approve", deadline, whole.replace("first trust of this repo; all", "all"))
             name = policy_name(common_dir)
             self.bao.call("PUT", f"sys/policies/acl/{name}", {"policy": policy_hcl(entries)})
@@ -696,7 +749,10 @@ class Broker:
                 "policies": [name], "ttl": f"{ttl[1]}s", "display_name": f"trust-{name}",
                 "meta": {"common_dir": common_dir, "manifest_sha256": sha, "unattended_max": unattended_max}})
             prev.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            prev.write_text(manifest)
+            prev.write_bytes(manifest.encode())
+            record = prev.with_suffix(".json.part")
+            record.write_text(json.dumps({"common_dir": common_dir, "uid": uid, "approved_at": time.time(), "sha256": sha}))
+            record.replace(prev.with_suffix(".json"))
             self.console.show(f"approved: {common_dir}\nswitch back with Ctrl+Alt+F7\n")
         return {"token": tok["auth"]["client_token"], "sha256": sha, "policy": name, "ttl": ttl[0]}
 
@@ -950,6 +1006,11 @@ def handle(conn: socket.socket, td: Broker) -> None:
                                       "url": "", "interfaces": ["org.varlink.service", IFACE]}})
             elif method == f"{IFACE}.WhoAmI":
                 reply({"parameters": peer_identity(conn)})
+            elif method == f"{IFACE}.Approved":
+                try:
+                    reply({"parameters": td.approved(params.get("common_dir"), peer_pid(conn)[1])})
+                except TrustError as e:
+                    reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
             elif method in (f"{IFACE}.Get", f"{IFACE}.Revoke"):
                 try:
                     reply({"parameters": td.get(params.get("token"), params.get("items")) if method.endswith(".Get")
@@ -972,7 +1033,7 @@ def handle(conn: socket.socket, td: Broker) -> None:
                 except TrustError as e:
                     reply({"error": f"{IFACE}.{e.name}", "parameters": {"message": str(e)}})
             elif method in (f"{IFACE}.Trust", f"{IFACE}.Import", f"{IFACE}.Restore"):
-                pid, _uid = peer_pid(conn)
+                pid, uid = peer_pid(conn)
 
                 def send_code(code: str, more: bool = bool(msg.get("more"))) -> None:
                     if more:
@@ -980,7 +1041,7 @@ def handle(conn: socket.socket, td: Broker) -> None:
                 try:
                     if method == f"{IFACE}.Trust":
                         out = td.trust(params.get("common_dir", ""), params.get("manifest", ""), requester(pid),
-                                       send_code)
+                                       send_code, uid)
                     elif method == f"{IFACE}.Restore":
                         out = td.restore(params.get("items"), requester(pid), send_code)
                     else:

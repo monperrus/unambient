@@ -1,6 +1,7 @@
 """unambient: the operator's side of the broker, unambientd.
 
     unambient trust [REPO]           ask unambientd to trust REPO's agent-permissions.toml (default: the current repo)
+    unambient approved [REPO]        print the approved text, its date and the end of each job's approval, as JSON
     unambient import SERVICE NAME    copy the Secret Service item (service=SERVICE, username=NAME) into OpenBao, to migrate it
               [--for UNIT] [--stdin]  let the system service UNIT read it; take the value from stdin
     unambient backup -o FILE [--json]  write every OpenBao item (kv/agents), age-encrypted, to FILE
@@ -15,6 +16,9 @@ token it gets back goes into your session keyring (`_ses`), possessor-only (0x3f
 It refuses when the session keyring is a named one (any process of the uid could link it), and
 when the manifest changed on disk while you were approving (ManifestChanged): the token is then
 revoked, not stored.
+
+`unambient approved` prints what was approved last, whatever the file says now. The tools that apply [agent.job] and
+[agent.network] read it, so an edit counts for nothing before `unambient trust`. Exit code 1 when nothing was approved.
 
 `unambient import` reads the item with secret-tool (its value never in argv or on screen) and sends it
 to unambientd, which asks on Ctrl+Alt+F12 and writes it to kv/data/agents/<SERVICE>/<NAME>. Agent sessions
@@ -162,6 +166,15 @@ def trust(repo: Path) -> int:
     return 0
 
 
+def approved(repo: Path) -> int:
+    msg = varlink_call("Approved", {"common_dir": repo_paths(repo)[0]}, lambda code: None)
+    if "error" in msg:
+        print(f"unambient: {msg['error'].rsplit('.', 1)[-1]}: {msg['parameters'].get('message', '')}", file=sys.stderr)
+        return 1
+    print(json.dumps(msg["parameters"]))
+    return 0
+
+
 def secret_service_value(service: str, name: str) -> str | None:
     """The Secret Service item's value, through secret-tool's stdout; None when there is no such item."""
     r = subprocess.run(["secret-tool", "lookup", "service", service, "username", name],
@@ -233,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("trust", help="trust a repo's agent-permissions.toml (approve on Ctrl+Alt+F12)")
     t.add_argument("repo", nargs="?", type=Path, default=Path.cwd())
+    p = sub.add_parser("approved", help="print a repo's approved agent-permissions.toml, with dates (JSON)")
+    p.add_argument("repo", nargs="?", type=Path, default=Path.cwd())
     i = sub.add_parser("import", help="copy a Secret Service item into OpenBao (approve on Ctrl+Alt+F12)")
     i.add_argument("service")
     i.add_argument("name")
@@ -249,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
         msg = varlink_call("WhoAmI", {}, lambda _c: None)
         print(json.dumps(msg.get("parameters", msg)))
         return 0 if "parameters" in msg else 1
+    if args.cmd == "approved":
+        return approved(args.repo)
     if args.cmd == "restore":
         return restore(sys.stdin)
     if args.cmd == "backup":

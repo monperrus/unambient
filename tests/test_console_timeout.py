@@ -15,7 +15,7 @@ from unambient import _broker as broker
 
 BLANK = "\033[2J\033[H"
 ACTIONS: dict[str, Any] = {
-    "trust": lambda td: td.trust("/home/x/repo/.git", '[project]\nname = "demo"\n', REQ, lambda code: None),
+    "trust": lambda td: td.trust("/home/x/repo/.git", '[project]\nname = "demo"\n', REQ, lambda code: None, 1000),
     "import": lambda td: td.import_item("svc", "alpha", "dummy", REQ, lambda code: None),
     "restore": lambda td: td.restore([{"service": "svc", "name": "alpha", "data": {"value": "dummy"}}], REQ,
                                      lambda code: None),

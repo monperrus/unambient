@@ -48,6 +48,7 @@ Each component runs as its own user, and the users form trust zones:
 ## Policy and approval
 
 - **Manifest.** Each repo declares in `agent-permissions.toml` (formerly `secretspec.toml`, still read), at its root, the items its runs may use, the mode of each (proxy, exec, value) with a reason when a weaker mode is chosen, and `unattended_max`, the time an unattended run may use the grant after the last approval (default 7 days), and `trust_ttl`, how long an approval lasts (default 8 hours, at most 7 days; the console shows it).
+- **Jobs and hosts.** The manifest may also say what a scheduled job (`[agent.job."NAME"]`: hosts, files, helpers) and the sessions of the repo (`[agent.network]`: hosts) may use. The same approval covers them. A job's approval lasts `valid` (default 180 days, at most 365), counted from the recorded date of the approval and not by a token: a stolen token is worth something, a date is not. Files that hold keys or run outside the sandbox are refused before the console. Approvals given before the date was recorded count for secrets only.
 
   A repo whose agents query two APIs, one through the proxy and one by value:
 
